@@ -113,6 +113,18 @@ echo -e "${BLUE}[1/5] 加载 ROS 2 环境与工程工作空间...${NC}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # 本脚本位于仓库 <repo>/sru_ws/ 下，据此推导仓库根目录（clone 后无需手动改路径）
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)" || REPO_ROOT=""
+# 若本仓库是经 vcstool 元仓库拉取的（<meta>/src/sru-local），推导元仓库根，
+# 用于加载其顶层 install（unitree_bridge / Super-LIO-Maploc 等）
+META_WS=""
+if [ -n "$REPO_ROOT" ]; then
+    _ws="$(dirname "$(dirname "$REPO_ROOT")")"   # <meta>/src/sru-local -> <meta>
+    if [ -f "$_ws/agile_nav.repos" ]; then
+        META_WS="$_ws"
+    fi
+fi
+if [ -z "$META_WS" ] && [ -d "$HOME/agile_nav_ws/install" ]; then
+    META_WS="$HOME/agile_nav_ws"
+fi
 
 # 定位相机导航配置文件
 if [ "$CAMERA_TYPE" = "realsense" ]; then
@@ -234,6 +246,10 @@ if [ -f "$HOME/go2w_nav_ros2_ws/install/setup.bash" ]; then
 fi
 if [ -f "$HOME/sru_ws/install/setup.bash" ]; then
     source "$HOME/sru_ws/install/setup.bash" 2>/dev/null || true
+fi
+# 加载元仓库顶层 install（agile_nav_ws 根目录 colcon build 的 unitree_bridge / Super-LIO-Maploc 等）
+if [ -n "$META_WS" ] && [ -f "$META_WS/install/setup.bash" ]; then
+    source "$META_WS/install/setup.bash" 2>/dev/null || true
 fi
 # 优先加载本仓库自身编译产物（clone 位置），保证模型/包版本与源码一致
 if [ -n "$REPO_ROOT" ] && [ -f "$REPO_ROOT/go2w_nav_ros2_ws/install/setup.bash" ]; then
