@@ -153,7 +153,7 @@ p_world = R(robot_yaw/pitch/roll) * p_base + p_robot
 ```yaml
   src/sru-local:
     type: git
-    url: git@github.com:Yichang-Feng/sru-local.git
+    url: git@github.com:agile-nav/sru-local.git
     version: main
 ```
 
@@ -170,7 +170,7 @@ vcs pull src                     # 更新全部子仓库
 **方式 B：独立 clone**（机载或开发机均可）：
 
 ```bash
-git clone https://github.com/Yichang-Feng/sru-local.git
+git clone https://github.com/agile-nav/sru-local.git
 ```
 
 两种方式启动脚本都能自动定位，无需手动改路径。
