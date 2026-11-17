@@ -5,7 +5,7 @@
 > 不新增任何输入话题、不新增桥接节点、不走 RViz 下点；里程计照常使用（Super-LIO `/lio/robo/odom`，无地图依赖）。
 > 平台：Unitree Go2W（Jetson Orin DevKit / Ubuntu 22.04 / ROS 2 Humble）｜深度相机：**Intel RealSense D435i**（本项目不涉及 ZED）
 > 机载接入：用户 `agile`；机器人自带 WiFi `GL-MT3000-ef3-5G` → **192.168.123.111**，`agile_guest` WiFi → **10.3.42.161**（SSH / NoMachine 任选）
-> 仓库范围：仅含局部 SRU 模块代码（`rl_nav_controller` 控制器整包 + `sru_ws/` 一键启动脚本）与默认 ONNX 模型，**不含任何全局导航代码**。
+> 仓库范围：仅含局部 SRU 模块代码（`rl_nav_controller` 控制器整包，含仅启动 SRU 节点的 `sru_local.launch.py`；+ `sru_ws/` 一键启动脚本）与默认 ONNX 模型，**不含任何全局导航代码**。
 
 ---
 
@@ -215,7 +215,65 @@ ros2 topic pub /goal_pose geometry_msgs/PoseStamped \
 
 > VLN（base）模式下 `frame_id` 被忽略，任意值均可；VLN 判定到点后停止发点即可。
 
-### 6.2 start_local_sru.sh 命令行可调参数
+### 6.2 只启动 SRU 节点本身（sru_local.launch.py）
+
+若定位 / 相机 / 底盘桥已在运行（例如由 VLN 上层或其他方式拉起），用该 launch 文件**只**启动 `rl_nav_controller` 策略节点。它**不**启动底盘桥（go2w_bridge / unitree_bridge）、Livox + Super-LIO 定位、RealSense 相机、静态 TF 与 RViz：
+
+```bash
+source /opt/ros/humble/setup.bash
+source <clone 位置>/go2w_nav_ros2_ws/install/setup.bash   # 本仓库编译产物（含 ONNX 模型）
+# 若还依赖其他工作空间（unitree_bridge / Super-LIO 等），先 source 对应 install
+
+ros2 launch rl_nav_controller sru_local.launch.py        # 默认即 VLN 模式
+ros2 launch rl_nav_controller sru_local.launch.py base_goal_arrive_threshold:=0.15 goal_stream_timeout:=1.5
+```
+
+> 需要自定义策略模型时，直接用 `ros2 run`（launch 文件不暴露 `--policy-path`）：
+> `ros2 run rl_nav_controller rl_nav_controller --policy-path /path/to/model.onnx --ros-args -p goal_frame_mode:=base`
+
+可调参数（默认即标准 VLN 部署值）：
+
+| 参数 | 默认 | 说明 |
+|:---|:---:|:---|
+| `goal_frame_mode` | `base` | `base`=所有 `/goal_pose` 按相对 base 的点处理（VLN）；`auto`=按 frame_id 判别；`world`=全部按世界绝对点 |
+| `goal_stream_timeout` | `0.0` | “无新点”看门狗（s），`0`=关闭，仅按位置到点 |
+| `base_goal_arrive_threshold` | `0.10` | VLN 相对点的位置到点半径（m） |
+| `depth_topic` | `/camera/camera/depth/image_rect_raw` | 深度图像话题（RealSense D435i） |
+| `min_depth` / `max_depth` | `0.15` / `10.0` | 有效深度范围（m） |
+| `odom_topic` | `/lio/robo/odom` | 里程计话题 |
+| `cmd_vel_topic` | `/cmd_vel` | 速度指令输出话题 |
+| `auto_unlock_bridge` | `true` | 启动时自动发布 `/motion_enabled`、`/startNavi`=True 解锁底盘门；退出时恢复 False |
+| `segment_arrive_threshold` | `0.20` | 全局路径段到点阈值（m），仅使用 `/global_path` 时生效 |
+
+#### SRU 节点话题清单
+
+**SRU 需要的输入话题（订阅）：**
+
+| 话题 | 类型 | 必需 | 说明 |
+|:---|:---|:---:|:---|
+| `/lio/robo/odom` | `nav_msgs/msg/Odometry` | **是** | 里程计（Super-LIO，`frame_id: world`）。相对点→世界点转换与 10 cm 到点判定均依赖它；未就绪时收到的相对点会被忽略（日志提示） |
+| `/camera/camera/depth/image_rect_raw` | `sensor_msgs/msg/Image` | **是** | RealSense D435i rectified 深度图（640×480@15Hz），策略推理输入；深度流丢失 >2 s 会刹停并进入 `error`（msgs=`zed_camera_lost`） |
+| `/goal_pose` | `geometry_msgs/msg/PoseStamped` | **是**（VLN） | VLN 下点话题；`base` 模式下所有点均按相对 base 处理 |
+| `/motion_enabled` | `std_msgs/msg/Bool` | 可选 | 底盘运动门：`False`→立即刹停并保持，`True`→恢复。节点启动时自动发 `True`（`auto_unlock_bridge=true`），该话题双向同语义 |
+| `/rsl_joy` | `sensor_msgs/msg/Joy` | 可选 | 手柄 A/B 键（go2w_bridge 发布）：B=刹停，A=启动/恢复 |
+| `/mission/control` | `std_msgs/msg/String` | 可选 | `"pause"`=刹停保持 / `"resume"`=恢复；可作 VLN 侧急停入口 |
+| `/cur_goal`、`/goal_3d` | `geometry_msgs/msg/PoseStamped` | 可选 | 其他目标输入入口，与 `/goal_pose` 同一处理逻辑 |
+| `/global_path` | `nav_msgs/msg/Path` | 可选 | 全局路径输入；纯 VLN 模式无需发布 |
+| `/loc/robo/odom` | `nav_msgs/msg/Odometry` | 可选 | 地图定位里程计，仅用于 map 帧位姿查询 |
+
+**SRU 发布的话题：**
+
+| 话题 | 类型 | 说明 |
+|:---|:---|:---|
+| `/cmd_vel` | `geometry_msgs/msg/Twist` | 发往底盘的速度指令（由 go2w_bridge / unitree_bridge 消费）；停止/到点时为零速。这是底盘侧唯一需要关注的速度话题 |
+| `/local_planner/status` | `std_msgs/msg/String` | 状态 JSON：`{"state":"...","msgs":[...]}`，1 Hz 心跳 + 状态变化即时发布；QoS reliable+transient_local（后加入的订阅者能收到最近一帧）。`state` ∈ `idle / running / stopped / goal_reached / error / failed`；VLN 到点后短暂经过 `goal_reached` 随即转回 `idle`，同时 `/cmd_vel`=0 |
+| `/startNavi` | `std_msgs/msg/Bool` | 底盘导航门：启动自动 `True`（解锁），退出时 `False`（上锁） |
+| `/motion_enabled` | `std_msgs/msg/Bool` | 底盘运动门，语义同上（与输入同话题名，双向） |
+| `/goal_pose` | `geometry_msgs/msg/PoseStamped` | 当前生效目标的复发布（可视化/调试用；**不要**把它当作“到点”信号，到点请看 status 或零速） |
+| `/walle_nav/robot_base_vel` | `geometry_msgs/msg/Twist` | base 速度备份副本，记录/调试用 |
+| `/vis/lookahead_goal`、`/vis/twist_cmd_marker`、`/vis/goal_vector_marker`、`/vis/moving_goal_marker`、`/vis/recorded_waypoints_marker` | `visualization_msgs/msg/Marker` | RViz 可视化标记，仅开启 RViz 时有意义 |
+
+### 6.3 start_local_sru.sh 命令行可调参数
 
 | 参数 | 说明 | 默认 |
 |:---|:---|:---|
@@ -238,7 +296,7 @@ ros2 topic pub /goal_pose geometry_msgs/PoseStamped \
 ./start_local_sru.sh --policy-path /path/to/model.onnx  # 指定自定义策略模型
 ```
 
-### 6.3 全局导航栈 / 其他启动方式
+### 6.4 全局导航栈 / 其他启动方式
 
 若使用自适应 launch 或 stairs 版本入口，直接给节点加参数：
 
