@@ -133,45 +133,40 @@ p_world = R(robot_yaw/pitch/roll) * p_base + p_robot
 
 ## 5. 拉取、编译与部署
 
-### 5.1 需要部署的文件
+### 5.1 仓库结构与文件位置
 
-| 仓库内路径 | 机载目标位置 | 说明 |
-|:---|:---|:---|
-| `go2w_nav_ros2_ws/src/rl_nav_controller/`（整包） | `~/go2w_nav_ros2_ws/src/rl_nav_controller/` | 控制器源码 + `deployment_policies/` 下随仓库提交的 ONNX 模型（`vae_encoder.onnx`、`nav_policy.onnx`） |
-| `sru_ws/start_local_sru.sh`、`stop_local_sru.sh`、`realsense_nav_override.yaml` | `~/sru_ws/` | 一键启动/停止脚本与 RealSense 相机覆盖配置（仓库内 `sru_ws/` 即机载 `~/sru_ws/` 的规范副本） |
+clone 后所有文件保留在克隆位置，**无需同步到机载固定目录**（不再要求 `~/sru_ws`、`~/go2w_nav_ros2_ws`）：
+
+| 仓库内路径 | 作用 |
+|:---|:---|
+| `go2w_nav_ros2_ws/src/rl_nav_controller/`（整包） | 控制器源码 + `deployment_policies/` 下随仓库提交的 ONNX 模型（`vae_encoder.onnx`、`nav_policy.onnx`） |
+| `sru_ws/start_local_sru.sh`、`stop_local_sru.sh`、`realsense_nav_override.yaml` | 一键启动/停止脚本与 RealSense 相机覆盖配置 |
+
+> 启动脚本会按自身位置推导仓库根目录（`<repo>/sru_ws/ → <repo>/`），自动找到控制器源码与本仓库编译出的 install 工作空间，**无需手动修改路径**。
 
 > 模型说明：默认策略模型为 **`nav_policy.onnx`**（随仓库提交于 `deployment_policies/`），`colcon build` 时由 `setup.py` 拷入 install share，控制器启动时默认加载；`vae_encoder.onnx` 启动时无条件加载，缺失则节点起不来。
 
 ### 5.2 拉取代码
 
-本仓库为独立仓库，直接 clone：
+本仓库为独立仓库，直接 clone（机载或开发机均可）：
 
 ```bash
 git clone https://github.com/Yichang-Feng/sru-local.git
 cd sru-local
 ```
 
-### 5.3 同步到机载并编译
+### 5.3 编译（在克隆位置，无需同步）
 
-在开发机上（拉取完成后）执行：
+直接在克隆位置编译（机载或开发机执行均可）：
 
 ```bash
-REPO=~/sru-local                  # 本仓库的本地 clone（路径按实际调整）
-ROBOT_IP=192.168.123.111          # 机器人自带 WiFi (GL-MT3000-ef3-5G)；走 agile_guest 时用 10.3.42.161
-
-# 1) 同步控制器整包（含 deployment_policies/ 下的 ONNX 模型）
-rsync -avz $REPO/go2w_nav_ros2_ws/src/rl_nav_controller/ \
-    agile@$ROBOT_IP:~/go2w_nav_ros2_ws/src/rl_nav_controller/
-
-# 2) 同步启动脚本与相机配置
-rsync -avz $REPO/sru_ws/start_local_sru.sh $REPO/sru_ws/stop_local_sru.sh \
-    $REPO/sru_ws/realsense_nav_override.yaml agile@$ROBOT_IP:~/sru_ws/
-ssh agile@$ROBOT_IP "chmod +x ~/sru_ws/start_local_sru.sh ~/sru_ws/stop_local_sru.sh"
-
-# 3) 机载编译（模型随包装入 install share）
-ssh agile@$ROBOT_IP "source /opt/ros/humble/setup.bash && cd ~/go2w_nav_ros2_ws && \
-    colcon build --packages-select rl_nav_controller --symlink-install"
+REPO=~/sru-local                  # 本仓库的实际 clone 位置（路径按实际调整）
+cd $REPO/go2w_nav_ros2_ws
+source /opt/ros/humble/setup.bash
+colcon build --packages-select rl_nav_controller --symlink-install   # 模型随包装入 install share
 ```
+
+> 编译后生成 `$REPO/go2w_nav_ros2_ws/install/`；启动脚本会自动 source 它（优先于机载其他工作空间），保证加载的模型/包与本仓库源码一致。
 
 > 若车端是全新机器（尚无 `~/go2w_nav_ros2_ws`）：Super-LIO、`go2w_bridge` 与 livox 激光雷达驱动不在本仓库内（属于团队全局导航部署 / `sru-navigation` 仓库），需先在机载获得并编译，再执行上述第 3 步；另外 `realsense2_camera` 也不在本仓库内，需机载预装（`sudo apt install ros-humble-realsense2-camera`）。
 
@@ -180,9 +175,11 @@ ssh agile@$ROBOT_IP "source /opt/ros/humble/setup.bash && cd ~/go2w_nav_ros2_ws 
 ### 6.1 一键启动局部 SRU（默认即 VLN 模式）
 
 ```bash
-cd ~/sru_ws
+cd ~/sru-local/sru_ws         # 实际克隆位置/sru_ws（路径按实际调整）
 ./start_local_sru.sh          # 默认 = --vln：base 相对点 + 关 RViz + 10 cm 到点，RealSense D435i
 ```
+
+> 脚本按自身位置推导仓库根目录，自动找到 `<repo>/go2w_nav_ros2_ws/src/rl_nav_controller` 源码（最高优先）与本仓库 install 工作空间，**无需手动改路径**。若把 `sru_ws/` 挪到其他位置，它会继续依次搜索 `$HOME/go2w_nav_ros2_ws/src/rl_nav_controller` 等常见位置；自定义路径时修改脚本内 `CANDIDATE_SCRIPTS`（源码查找）与顶部 source 块（工作空间加载）即可。
 
 停止：启动终端 `Ctrl+C`（自动安全清理全部节点），或另开终端执行 `./stop_local_sru.sh`。
 

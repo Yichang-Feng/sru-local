@@ -111,6 +111,8 @@ echo -e "${CYAN}================================================================
 # 1. 加载 ROS 2 及机载工程环境
 echo -e "${BLUE}[1/5] 加载 ROS 2 环境与工程工作空间...${NC}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 本脚本位于仓库 <repo>/sru_ws/ 下，据此推导仓库根目录（clone 后无需手动改路径）
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)" || REPO_ROOT=""
 
 # 定位相机导航配置文件
 if [ "$CAMERA_TYPE" = "realsense" ]; then
@@ -232,6 +234,10 @@ if [ -f "$HOME/go2w_nav_ros2_ws/install/setup.bash" ]; then
 fi
 if [ -f "$HOME/sru_ws/install/setup.bash" ]; then
     source "$HOME/sru_ws/install/setup.bash" 2>/dev/null || true
+fi
+# 优先加载本仓库自身编译产物（clone 位置），保证模型/包版本与源码一致
+if [ -n "$REPO_ROOT" ] && [ -f "$REPO_ROOT/go2w_nav_ros2_ws/install/setup.bash" ]; then
+    source "$REPO_ROOT/go2w_nav_ros2_ws/install/setup.bash" 2>/dev/null || true
 fi
 
 # 记录所有后台进程 PID
@@ -452,6 +458,8 @@ fi
 
 # 优先直接使用源码执行，彻底规避 colcon build setuptools entry_points 缓存脱节
 CANDIDATE_SCRIPTS=(
+    # 同仓库克隆位置（脚本在 <repo>/sru_ws/，控制器源码为仓库内固定相对路径），最高优先
+    "$REPO_ROOT/go2w_nav_ros2_ws/src/rl_nav_controller/rl_nav_controller/rl_nav_controller.py"
     # ~/go2w_nav_ros2_ws 是 sync_to_go2w_nav.sh 实际更新的工作空间，优先使用
     "$HOME/go2w_nav_ros2_ws/src/rl_nav_controller/rl_nav_controller/rl_nav_controller.py"
     "$HOME/sru_ws/src/sru-robot-deployment/rl_nav_controller/rl_nav_controller/rl_nav_controller.py"
@@ -475,7 +483,7 @@ if [ -z "$SRC_SCRIPT" ] && [ -n "$FALLBACK_SCRIPT" ]; then
     SRC_SCRIPT="$FALLBACK_SCRIPT"
     if [ "$GOAL_FRAME_MODE" != "world" ]; then
         echo -e "${RED}[!] 警告: 找到的控制器源码不包含 VLN base 目标支持: ${SRC_SCRIPT}${NC}"
-        echo -e "${RED}    运行中的代码可能是旧版本，请重新同步并在机载端 colcon build。${NC}"
+        echo -e "${RED}    运行中的代码可能是旧版本，请在本仓库所在工作空间重新拉取/同步并 colcon build。${NC}"
     fi
 fi
 
