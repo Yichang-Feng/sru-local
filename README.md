@@ -141,6 +141,7 @@ p_world = R(robot_yaw/pitch/roll) * p_base + p_robot
 |:---|:---|
 | `go2w_nav_ros2_ws/src/rl_nav_controller/`（整包） | 控制器源码 + `deployment_policies/` 下随仓库提交的 ONNX 模型（`vae_encoder.onnx`、`nav_policy.onnx`） |
 | `sru_ws/start_local_sru.sh`、`stop_local_sru.sh`、`realsense_nav_override.yaml` | 一键启动/停止脚本与 RealSense 相机覆盖配置 |
+| `sru_ws/setup_sru.bash` | 单条 `source` 配置 SRU 环境（自动编译/加载正确工作空间），供 `sru_local.launch.py` 使用 |
 
 > 启动脚本会按自身位置推导仓库根目录（`<repo>/sru_ws/ → <repo>/`），自动找到控制器源码与本仓库编译出的 install 工作空间，**无需手动修改路径**。
 
@@ -176,6 +177,8 @@ git clone https://github.com/agile-nav/sru-local.git
 两种方式启动脚本都能自动定位，无需手动改路径。
 
 ### 5.3 编译（无需同步）
+
+日常启动只需 `source sru_ws/setup_sru.bash`，它会在需要时自动执行下面的编译；本节供手动控制编译过程。
 
 `rl_nav_controller` 在本仓库内嵌套于 `go2w_nav_ros2_ws/src/`，需在该子工作空间内编译：
 
@@ -220,13 +223,14 @@ ros2 topic pub /goal_pose geometry_msgs/PoseStamped \
 若定位 / 相机 / 底盘桥已在运行（例如由 VLN 上层或其他方式拉起），用该 launch 文件**只**启动 `rl_nav_controller` 策略节点。它**不**启动底盘桥（go2w_bridge / unitree_bridge）、Livox + Super-LIO 定位、RealSense 相机、静态 TF 与 RViz：
 
 ```bash
-source /opt/ros/humble/setup.bash
-source <clone 位置>/go2w_nav_ros2_ws/install/setup.bash   # 本仓库编译产物（含 ONNX 模型）
-# 若还依赖其他工作空间（unitree_bridge / Super-LIO 等），先 source 对应 install
-
-ros2 launch rl_nav_controller sru_local.launch.py        # 默认即 VLN 模式
+source <仓库>/sru_ws/setup_sru.bash                 # 唯一需要 source 的脚本
+ros2 launch rl_nav_controller sru_local.launch.py  # 默认即 VLN 模式
 ros2 launch rl_nav_controller sru_local.launch.py base_goal_arrive_threshold:=0.15 goal_stream_timeout:=1.5
 ```
+
+`setup_sru.bash` 会自动 source ROS 2、元仓库/依赖工作空间，并在 `rl_nav_controller` 未编译、缺少 `sru_local.launch.py` 或残留旧机器 Python 3.8 产物时，**只重建这一个包**（`colcon build --packages-select rl_nav_controller --symlink-install`）。已编译且版本正确时不会再触发编译。手动 `source <build_ws>/install/setup.bash` 再 launch 也等价；`SRU_FORCE_BUILD=1` 可强制重建。
+
+> 前置条件：系统 Python（默认 `/usr/bin/python3`）需要 `onnxruntime`。若装在其他位置，用 `SRU_PYTHON_DEPS=/path/to/site-packages` 指定；`ROS_SETUP`、`SRU_BUILD_WS`、`SRU_PYTHON` 也可按需覆盖。策略输入（定位/深度/底盘桥）不由此 launch 启动，需另行运行。
 
 > 需要自定义策略模型时，直接用 `ros2 run`（launch 文件不暴露 `--policy-path`）：
 > `ros2 run rl_nav_controller rl_nav_controller --policy-path /path/to/model.onnx --ros-args -p goal_frame_mode:=base`
