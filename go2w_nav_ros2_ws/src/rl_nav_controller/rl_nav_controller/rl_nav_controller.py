@@ -683,7 +683,8 @@ class NavigationPolicyNode(Node):
         _qx = odom_msg.pose.pose.orientation.x
         _qy = odom_msg.pose.pose.orientation.y
         _qz = odom_msg.pose.pose.orientation.z
-        if (_qw * _qw + _qx * _qx + _qy * _qy + _qz * _qz) < 1e-12:
+        _q_norm_sq = _qw * _qw + _qx * _qx + _qy * _qy + _qz * _qz
+        if (not np.isfinite(_q_norm_sq)) or _q_norm_sq < 1e-12:
             # Super-LIO may publish a not-yet-initialized identity-less pose at startup.
             # Do not feed a zero-norm quaternion to scipy; wait for a valid odometry.
             if not getattr(self, 'odom_ready', False):
@@ -1622,7 +1623,10 @@ class NavigationPolicyNode(Node):
     # ------------------------------
     def convert_vel_frame(self, vel_vec, orientation_w):
         quat_xyzw = [orientation_w[1], orientation_w[2], orientation_w[3], orientation_w[0]]
-        rotation = R.from_quat(quat_xyzw)
+        quat = np.asarray(quat_xyzw, dtype=float)
+        if (not np.all(np.isfinite(quat))) or np.linalg.norm(quat) < 1e-6:
+            return [0.0] * len(vel_vec)
+        rotation = R.from_quat(quat)
         inv_rot = rotation.inv()
         out = inv_rot.apply(np.array(vel_vec))
         return out.tolist()
@@ -1632,7 +1636,10 @@ class NavigationPolicyNode(Node):
     # ------------------------------
     def projected_gravity_vector(self, robot_orientation_w):
         quat_xyzw = [robot_orientation_w[1], robot_orientation_w[2], robot_orientation_w[3], robot_orientation_w[0]]
-        rotation = R.from_quat(quat_xyzw)
+        quat = np.asarray(quat_xyzw, dtype=float)
+        if (not np.all(np.isfinite(quat))) or np.linalg.norm(quat) < 1e-6:
+            return [0.0, 0.0, -1.0]
+        rotation = R.from_quat(quat)
         inv_rot = rotation.inv()
 
         gravity = np.array([0.0, 0.0, -9.81])
