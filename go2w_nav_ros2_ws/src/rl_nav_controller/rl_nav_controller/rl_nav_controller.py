@@ -679,17 +679,22 @@ class NavigationPolicyNode(Node):
             self.robot_frame_id = odom_msg.child_frame_id
 
         # 3) Store robot position & orientation
+        _qw = odom_msg.pose.pose.orientation.w
+        _qx = odom_msg.pose.pose.orientation.x
+        _qy = odom_msg.pose.pose.orientation.y
+        _qz = odom_msg.pose.pose.orientation.z
+        if (_qw * _qw + _qx * _qx + _qy * _qy + _qz * _qz) < 1e-12:
+            # Super-LIO may publish a not-yet-initialized identity-less pose at startup.
+            # Do not feed a zero-norm quaternion to scipy; wait for a valid odometry.
+            if not getattr(self, 'odom_ready', False):
+                self.get_logger().warn('Waiting for valid odometry orientation (zero-norm quaternion received).')
+            return
         self.robot_pos_w = [
             odom_msg.pose.pose.position.x,
             odom_msg.pose.pose.position.y,
             odom_msg.pose.pose.position.z
         ]
-        self.robot_orientation_w = [
-            odom_msg.pose.pose.orientation.w,
-            odom_msg.pose.pose.orientation.x,
-            odom_msg.pose.pose.orientation.y,
-            odom_msg.pose.pose.orientation.z
-        ]
+        self.robot_orientation_w = [_qw, _qx, _qy, _qz]
 
         # 4) Extract raw linear & angular vel from odom (world‐frame)
         self.linear_vel_w = [
