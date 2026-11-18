@@ -490,6 +490,13 @@ class NavigationPolicyNode(Node):
         self.motion_enable_publisher = self.create_publisher(
             Bool, self.motion_enable_topic, motion_enable_qos
         )
+        # 订阅端必须比发布端更宽松：底盘桥的 /motion_enabled 是 VOLATILE，
+        # 这里若要求 TRANSIENT_LOCAL 会被判为 QoS 不兼容而收不到急停/使能消息。
+        motion_enable_sub_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
         self.lookahead_marker_publisher = self.create_publisher(
             Marker, '/vis/lookahead_goal', 10
         )
@@ -542,7 +549,7 @@ class NavigationPolicyNode(Node):
             String, self.stop_topic, self.mission_control_callback, 10
         )
         self.motion_enable_subscriber = self.create_subscription(
-            Bool, self.motion_enable_topic, self.motion_enable_callback, motion_enable_qos
+            Bool, self.motion_enable_topic, self.motion_enable_callback, motion_enable_sub_qos
         )
 
         # Utilities
