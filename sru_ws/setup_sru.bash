@@ -82,12 +82,17 @@ _sru_setup_main() {
     fi
 
     # 仅在产物缺失/过期时重建，避免每次 source 都跑 colcon
-    local need_build=0
+    local need_build=0 stamp_file
+    stamp_file="$build_ws/install/rl_nav_controller/.sru_setup_stamp"
     if [ "${SRU_FORCE_BUILD:-0}" = "1" ]; then
         need_build=1
     elif [ ! -f "$install_setup" ] || [ ! -f "$launch_file" ]; then
         need_build=1
     elif grep -q 'python3\.8' "$build_ws/install/rl_nav_controller/share/rl_nav_controller/hook/pythonpath.sh" 2>/dev/null; then
+        need_build=1
+    elif [ ! -f "$stamp_file" ]; then
+        need_build=1
+    elif find "$repo_root/go2w_nav_ros2_ws/src/rl_nav_controller" -type f -newer "$stamp_file" -print -quit 2>/dev/null | grep -q .; then
         need_build=1
     fi
 
@@ -100,6 +105,7 @@ _sru_setup_main() {
         # 旧机器拷来的 build/install 带 Python 3.8 元数据，必须整体替换该包产物
         rm -rf "$build_ws/build/rl_nav_controller" "$build_ws/install/rl_nav_controller"
         ( cd "$build_ws" && colcon build --packages-select rl_nav_controller --symlink-install ) || return 1
+        touch "$stamp_file" 2>/dev/null || true
     fi
 
     # 先加载其余工作空间，再加载 SRU 所在工作空间，保证 rl_nav_controller 不被旧版本覆盖
