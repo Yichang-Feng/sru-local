@@ -128,7 +128,7 @@ fi
 
 # 定位相机导航配置文件
 if [ "$CAMERA_TYPE" = "realsense" ]; then
-    DEPTH_TOPIC="/camera/camera/depth/image_rect_raw"
+    DEPTH_TOPIC="/camera/depth/image_rect_raw"
     CAMERA_MIN_DEPTH="0.15"
     CAMERA_MAX_DEPTH="10.0"
 

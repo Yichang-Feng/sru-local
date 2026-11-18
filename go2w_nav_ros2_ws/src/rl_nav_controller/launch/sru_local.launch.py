@@ -42,7 +42,7 @@ def generate_launch_description():
     # ------------------------------------------------------------------
     depth_topic_arg = DeclareLaunchArgument(
         'depth_topic',
-        default_value='/camera/camera/depth/image_rect_raw',
+        default_value='/camera/depth/image_rect_raw',
         description='深度图像话题（RealSense D435i 原生 rectified 深度）')
     min_depth_arg = DeclareLaunchArgument('min_depth', default_value='0.15', description='最小有效深度 (m)')
     max_depth_arg = DeclareLaunchArgument('max_depth', default_value='10.0', description='最大有效深度 (m)')

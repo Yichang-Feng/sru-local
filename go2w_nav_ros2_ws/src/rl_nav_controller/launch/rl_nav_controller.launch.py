@@ -68,7 +68,7 @@ def generate_launch_description():
     goal_reached_timeout_arg = DeclareLaunchArgument('goal_reached_timeout', default_value='1.0', description='Goal reached timeout before auto transition to idle')
     goal_reached_timeout = LaunchConfiguration('goal_reached_timeout')
 
-    depth_topic_arg = DeclareLaunchArgument('depth_topic', default_value='/camera/camera/depth/image_rect_raw', description='Depth image topic')
+    depth_topic_arg = DeclareLaunchArgument('depth_topic', default_value='/camera/depth/image_rect_raw', description='Depth image topic')
     depth_topic = LaunchConfiguration('depth_topic')
 
     min_depth_arg = DeclareLaunchArgument('min_depth', default_value='0.25', description='Min depth in meters')

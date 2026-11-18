@@ -920,11 +920,11 @@ class NavigationPolicyNode(Node):
                     self.set_state(
                         NavState.ERROR,
                         reason=f"ZED camera depth frame timeout ({elapsed:.1f}s > {self.camera_timeout:.1f}s)",
-                        error_msg="zed_camera_lost"
+                        error_msg="camera_lost"
                     )
                     self.get_logger().error(
                         '\033[91m' +
-                        f'[Safety Watchdog] ZED camera depth frames lost ({elapsed:.1f}s > {self.camera_timeout:.1f}s)! Robot stopped, state -> ERROR (msgs="zed_camera_lost").' +
+                        f'[Safety Watchdog] Camera depth frames lost ({elapsed:.1f}s > {self.camera_timeout:.1f}s)! Robot stopped, state -> ERROR (msgs="camera_lost").' +
                         '\033[0m'
                     )
                 else:

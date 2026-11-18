@@ -379,7 +379,7 @@ class NavigationPolicyNode(Node):
         self.declare_parameter('goal_reached_timeout', getattr(constants, 'DEFAULT_GOAL_REACHED_TIMEOUT', 1.0))
         self.declare_parameter('report_failure', getattr(constants, 'REPORT_FAILURE', True))
         self.declare_parameter('path_frame_id', '')
-        self.declare_parameter('depth_topic', getattr(constants, 'DEFAULT_DEPTH_TOPIC', '/camera/camera/depth/image_rect_raw'))
+        self.declare_parameter('depth_topic', getattr(constants, 'DEFAULT_DEPTH_TOPIC', '/camera/depth/image_rect_raw'))
         self.declare_parameter('min_depth', float(min_depth))
         self.declare_parameter('max_depth', float(max_depth))
 
@@ -896,11 +896,11 @@ class NavigationPolicyNode(Node):
                     self.set_state(
                         NavState.ERROR,
                         reason=f"ZED camera depth frame timeout ({elapsed:.1f}s > {self.camera_timeout:.1f}s)",
-                        error_msg="zed_camera_lost"
+                        error_msg="camera_lost"
                     )
                     self.get_logger().error(
                         '\033[91m' +
-                        f'[Safety Watchdog] ZED camera depth frames lost ({elapsed:.1f}s > {self.camera_timeout:.1f}s)! Robot stopped, state -> ERROR (msgs="zed_camera_lost").' +
+                        f'[Safety Watchdog] Camera depth frames lost ({elapsed:.1f}s > {self.camera_timeout:.1f}s)! Robot stopped, state -> ERROR (msgs="camera_lost").' +
                         '\033[0m'
                     )
                 else:

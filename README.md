@@ -245,7 +245,7 @@ ros2 launch rl_nav_controller sru_local.launch.py base_goal_arrive_threshold:=0.
 | `goal_frame_mode` | `base` | `base`=所有 `/goal_pose` 按相对 base 的点处理（VLN）；`auto`=按 frame_id 判别；`world`=全部按世界绝对点 |
 | `goal_stream_timeout` | `0.0` | “无新点”看门狗（s），`0`=关闭，仅按位置到点 |
 | `base_goal_arrive_threshold` | `0.10` | VLN 相对点的位置到点半径（m） |
-| `depth_topic` | `/camera/camera/depth/image_rect_raw` | 深度图像话题（RealSense D435i） |
+| `depth_topic` | `/camera/depth/image_rect_raw` | 深度图像话题（RealSense D435i） |
 | `min_depth` / `max_depth` | `0.15` / `10.0` | 有效深度范围（m） |
 | `odom_topic` | `/lio/robo/odom` | 里程计话题 |
 | `cmd_vel_topic` | `/cmd_vel` | 速度指令输出话题 |
@@ -259,7 +259,7 @@ ros2 launch rl_nav_controller sru_local.launch.py base_goal_arrive_threshold:=0.
 | 话题 | 类型 | 必需 | 说明 |
 |:---|:---|:---:|:---|
 | `/lio/robo/odom` | `nav_msgs/msg/Odometry` | **是** | 里程计（Super-LIO，`frame_id: world`）。相对点→世界点转换与 10 cm 到点判定均依赖它；未就绪时收到的相对点会被忽略（日志提示） |
-| `/camera/camera/depth/image_rect_raw` | `sensor_msgs/msg/Image` | **是** | RealSense D435i rectified 深度图（640×480@15Hz），策略推理输入；深度流丢失 >2 s 会刹停并进入 `error`（msgs=`zed_camera_lost`） |
+| `/camera/depth/image_rect_raw` | `sensor_msgs/msg/Image` | **是** | RealSense D435i rectified 深度图（640×480@15Hz），策略推理输入；深度流丢失 >2 s 会刹停并进入 `error`（msgs=`camera_lost`） |
 | `/goal_pose` | `geometry_msgs/msg/PoseStamped` | **是**（VLN） | VLN 下点话题；`base` 模式下所有点均按相对 base 处理 |
 | `/motion_enabled` | `std_msgs/msg/Bool` | 可选 | 底盘运动门：`False`→立即刹停并保持，`True`→恢复。节点启动时自动发 `True`（`auto_unlock_bridge=true`），该话题双向同语义 |
 | `/rsl_joy` | `sensor_msgs/msg/Joy` | 可选 | 手柄 A/B 键（go2w_bridge 发布）：B=刹停，A=启动/恢复 |

@@ -9,8 +9,8 @@ NEAR_GOAL_THRESHOLD_MULTIPLIER = 2.0
 JOYSTICK_TIMEOUT = 15.0  # seconds
 
 # Depth camera parameters
-DEFAULT_DEPTH_TOPIC = '/camera/camera/depth/image_rect_raw'
-REALSENSE_DEPTH_TOPIC = '/camera/camera/depth/image_rect_raw'
+DEFAULT_DEPTH_TOPIC = '/camera/depth/image_rect_raw'
+REALSENSE_DEPTH_TOPIC = '/camera/depth/image_rect_raw'
 REALSENSE_DEPTH_TOPIC_ALIGNED = '/camera/camera/aligned_depth_to_color/image_raw'
 
 # Model parameters
