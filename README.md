@@ -4,8 +4,8 @@
 > 目标：上层为 VLN 模型，本模块**只做点的跟随**——VLN 在**现有** `/goal_pose` 话题上发布“相对机器人 base 的位置点”，SRU 负责跟随；VLN 判定到点后停止发点，SRU 完成最后一个点（10 cm 内）后刹停并等待下一个点。
 > 不新增任何输入话题、不新增桥接节点、不走 RViz 下点；里程计照常使用（Super-LIO `/lio/robo/odom`，无地图依赖）。
 > 平台：Unitree Go2W（Jetson Orin DevKit / Ubuntu 22.04 / ROS 2 Humble）｜深度相机：**Intel RealSense D435i**（本项目不涉及 ZED）
-> 机载接入：用户 `agile`；机器人自带 WiFi `GL-MT3000-ef3-5G` → **192.168.123.111**，`agile_guest` WiFi → **10.3.42.161**（SSH / NoMachine 任选）
-> 仓库范围：仅含局部 SRU 模块代码（`rl_nav_controller` 控制器整包，含仅启动 SRU 节点的 `sru_local.launch.py`；+ `sru_ws/` 一键启动脚本）与默认 ONNX 模型，**不含任何全局导航代码**。
+> 机载接入：`ssh unitree@192.168.123.18`（当前部署主机；旧的 `agile@192.168.123.111` / `10.3.42.161` 地址已不再使用）
+> 仓库范围：仅含局部 SRU 模块代码（`rl_nav_controller` 控制器整包，含仅启动 SRU 节点的 `sru_local.launch.py`；+ `sru_ws/setup_sru.bash` 启动环境脚本）与默认 ONNX 模型，**不含任何全局导航代码**。旧版 `sru_ws/start_local_sru.sh` 仅作历史保留，当前部署不再使用。
 
 ---
 
@@ -37,7 +37,7 @@ ros2 topic pub /goal_pose geometry_msgs/msg/PoseStamped \
 |:---|:---|:---|:---|
 | RViz 2D Goal Pose | `/goal_pose` | `map` | `local_sru.rviz` / `rviz.rviz` 的 Fixed Frame 为 `map` |
 | VLN（本功能） | `/goal_pose` | `base_link` 等 base 帧 | 位置相对当前机器人 base |
-| Super-LIO 里程计 | `/lio/robo/odom` | `world`（child `base`） | `start_local_sru.sh` 广播恒等静态 TF `map -> world` |
+| Super-LIO 里程计 | `/lio/robo/odom` | `world`（child `base`） | `map -> world` 静态 TF 由定位/外部模块广播；SRU 的 launch 不负责（旧版一键脚本曾广播） |
 
 因此 RViz 下点（`map`）与 SRU 的 `world` 里程计是一致的；VLN 下点则必须先经 base→world 变换（节点内部完成）。
 
@@ -140,7 +140,8 @@ p_world = R(robot_yaw/pitch/roll) * p_base + p_robot
 | 仓库内路径 | 作用 |
 |:---|:---|
 | `go2w_nav_ros2_ws/src/rl_nav_controller/`（整包） | 控制器源码 + `deployment_policies/` 下随仓库提交的 ONNX 模型（`vae_encoder.onnx`、`nav_policy.onnx`） |
-| `sru_ws/start_local_sru.sh`、`stop_local_sru.sh`、`realsense_nav_override.yaml` | 一键启动/停止脚本与 RealSense 相机覆盖配置 |
+| `sru_ws/start_local_sru.sh`、`stop_local_sru.sh` | 旧版一键启动/停止脚本，**当前部署不再使用**，仅作历史保留 |
+| `sru_ws/realsense_nav_override.yaml` | 相机参数覆盖配置（供相机模块使用） |
 | `sru_ws/setup_sru.bash` | 单条 `source` 配置 SRU 环境（自动编译/加载正确工作空间），供 `sru_local.launch.py` 使用 |
 
 > 启动脚本会按自身位置推导仓库根目录（`<repo>/sru_ws/ → <repo>/`），自动找到控制器源码与本仓库编译出的 install 工作空间，**无需手动修改路径**。
@@ -149,12 +150,14 @@ p_world = R(robot_yaw/pitch/roll) * p_base + p_robot
 
 ### 5.2 拉取代码
 
-**方式 A：经团队元仓库（推荐）**。把元仓库目录（含 `agile_nav.repos`，如 `~/agile_nav_ws`）中原来的 `src/sru-navigation` 条目改为：
+> 仓库同时推送到 `git@github.com:Yichang-Feng/sru-local.git`（个人）与 `git@github.com:agile-nav/sru-local.git`（团队），内容一致。下文以个人仓库为例；元仓库 manifest 若仍使用团队地址，无需修改。
+
+**方式 A：经团队元仓库（推荐）**。把元仓库目录（含 `agile_nav.repos`，如 `~/agile_nav_ws`）中的 `src/sru-local` 条目写成：
 
 ```yaml
   src/sru-local:
     type: git
-    url: git@github.com:agile-nav/sru-local.git
+    url: git@github.com:Yichang-Feng/sru-local.git
     version: main
 ```
 
@@ -171,16 +174,16 @@ vcs pull src                     # 更新全部子仓库
 **方式 B：独立 clone**（机载或开发机均可）：
 
 ```bash
-git clone https://github.com/agile-nav/sru-local.git
+git clone git@github.com:Yichang-Feng/sru-local.git
 ```
 
-两种方式启动脚本都能自动定位，无需手动改路径。
+两种方式目录结构一致；`setup_sru.bash` 按脚本位置自动定位，无需手动改路径。
 
 ### 5.3 编译（无需同步）
 
 日常启动只需 `source sru_ws/setup_sru.bash`，它会在需要时自动执行下面的编译；本节供手动控制编译过程。
 
-`rl_nav_controller` 在本仓库内嵌套于 `go2w_nav_ros2_ws/src/`，需在该子工作空间内编译：
+`rl_nav_controller` 在本仓库内嵌套于 `go2w_nav_ros2_ws/src/`；可在该子工作空间手动编译：
 
 ```bash
 WS=~/agile_nav_ws                 # 元仓库目录（含 agile_nav.repos；路径按实际调整）
@@ -192,7 +195,7 @@ colcon build --packages-select rl_nav_controller --symlink-install   # 模型随
 cd $WS && colcon build
 ```
 
-> 启动脚本会自动 source `$WS/install/` 与 `<repo>/go2w_nav_ros2_ws/install/`（后者优先级更高），保证加载的模型/包与本仓库源码一致。
+> 元仓库布局下，`setup_sru.bash` 会在 `<meta>` 根目录执行同样的 `colcon build --packages-select rl_nav_controller --symlink-install`（colcon 能发现嵌套包），无需手动切到子工作空间。随后按“其他工作空间 → SRU 工作空间”的顺序 source，保证 `rl_nav_controller` 不被旧版本覆盖。
 
 > 若车端是全新机器（尚无 `~/go2w_nav_ros2_ws`）：Super-LIO、`go2w_bridge` 与 livox 激光雷达驱动不在本仓库内（属于团队全局导航部署 / `sru-navigation` 仓库），需先在机载获得并编译，再执行上述第 3 步；另外 `realsense2_camera` 也不在本仓库内，需机载预装（`sudo apt install ros-humble-realsense2-camera`）。
 
