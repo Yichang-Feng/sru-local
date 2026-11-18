@@ -487,6 +487,10 @@ class NavigationPolicyNode(Node):
         self.heading_align_terminal_pos = None
         self.heading_align_start_time = None
         self.heading_align_stable_count = 0
+        # None = use the world/odom pose (single goals); a frame name = use that frame (global paths).
+        self.heading_align_frame_id = None
+        # Whether the active single goal carries an explicit heading constraint.
+        self.goal_has_heading = False
 
         # Publishers
         self.cmd_vel_publisher = self.create_publisher(
@@ -943,6 +947,10 @@ class NavigationPolicyNode(Node):
         """
         if not self.goal_is_relative or self.goal_stream_timeout <= 0.0:
             return
+        # During in-place heading alignment the alignment watchdog owns the
+        # timeout; a stale point stream must not brake the rotating robot.
+        if self.is_aligning_heading:
+            return
         if self.last_goal_rx_time is None or self.state != NavState.RUNNING:
             return
 
@@ -961,6 +969,8 @@ class NavigationPolicyNode(Node):
             self.goal_is_relative = False
             self.last_goal_rx_time = None
             self.is_aligning_heading = False
+            self.heading_align_frame_id = None
+            self.goal_has_heading = False
             self.set_state(
                 NavState.STOPPED,
                 reason=(f"VLN goal stream stale ({age:.2f}s > {self.goal_stream_timeout:.2f}s): "
@@ -1043,6 +1053,8 @@ class NavigationPolicyNode(Node):
         self.heading_align_terminal_pos = None
         self.heading_align_start_time = None
         self.heading_align_stable_count = 0
+        self.heading_align_frame_id = None
+        self.goal_has_heading = False
         self.path_tracker.clear()
         self.target_pos_w = None
         self.target_yaw_w = None
@@ -1057,38 +1069,27 @@ class NavigationPolicyNode(Node):
         )
         self.set_state(NavState.IDLE, reason="Goal reached reported, immediate transition to IDLE")
 
-    def _handle_terminal_heading_alignment(self, frame_id='map'):
-        """Execute smooth terminal heading alignment with deadband compensation and low-pass filtering."""
-        pos_in_frame, ori_in_frame = self.get_robot_pose_in_frame(frame_id) if hasattr(self, 'get_robot_pose_in_frame') else (None, None)
-        curr_robot_pos = pos_in_frame if pos_in_frame is not None else self.robot_pos_w
-        curr_robot_ori = ori_in_frame if ori_in_frame is not None else self.robot_orientation_w
+    def _handle_terminal_heading_alignment(self, frame_id=None):
+        """Execute in-place heading alignment with deadband compensation and low-pass filtering.
+
+        ``frame_id=None`` uses the world/odom pose (single-goal heading is
+        expressed in that frame); passing a frame name uses the localized pose
+        in that frame (global-path terminal heading).
+        """
+        if frame_id is None:
+            curr_robot_pos = self.robot_pos_w
+            curr_robot_ori = self.robot_orientation_w
+        else:
+            pos_in_frame, ori_in_frame = (
+                self.get_robot_pose_in_frame(frame_id) if hasattr(self, 'get_robot_pose_in_frame') else (None, None)
+            )
+            curr_robot_pos = pos_in_frame if pos_in_frame is not None else self.robot_pos_w
+            curr_robot_ori = ori_in_frame if ori_in_frame is not None else self.robot_orientation_w
         if curr_robot_pos is None or curr_robot_ori is None:
             self._stop_robot()
             return
 
-        # 1. Timeout watchdog
-        if self.heading_align_start_time is not None and (self.robot_odom_time - self.heading_align_start_time > self.terminal_heading_timeout):
-            self.get_logger().warn(
-                f'[TerminalHeading] Alignment timeout ({self.terminal_heading_timeout:.1f}s exceeded). '
-                'Forcing stop and completing goal.'
-            )
-            self._finish_terminal_goal(reason="Terminal heading alignment timed out")
-            return
-
-        # 2. Position drift guard
-        if self.heading_align_terminal_pos is not None:
-            drift_dist = float(np.linalg.norm(
-                np.array(curr_robot_pos[:2]) - np.array(self.heading_align_terminal_pos[:2])
-            ))
-            if drift_dist > self.terminal_heading_drift_tol:
-                self.get_logger().warn(
-                    f'[TerminalHeading] Position drift detected ({drift_dist:.2f}m > {self.terminal_heading_drift_tol:.2f}m). '
-                    'Forcing stop and completing goal to prevent drift.'
-                )
-                self._finish_terminal_goal(reason=f"Terminal goal completed on drift threshold ({drift_dist:.2f}m)")
-                return
-
-        # 3. Calculate yaw error (wrap to [-pi, pi])
+        # Calculate yaw error (wrap to [-pi, pi])
         qw, qx, qy, qz = (
             float(curr_robot_ori[0]), float(curr_robot_ori[1]),
             float(curr_robot_ori[2]), float(curr_robot_ori[3])
@@ -1145,6 +1146,101 @@ class NavigationPolicyNode(Node):
             f'[TerminalHeading] Aligning: err={math.degrees(yaw_err):.1f}°, target_wz={target_wz:.2f}rad/s, filt_wz={twist.angular.z:.2f}rad/s',
             throttle_duration_sec=0.5
         )
+
+    def _is_repeated_goal_during_alignment(self, target_pos_w, target_yaw, has_heading):
+        """Whether a newly received goal is the one we are already aligning to.
+
+        VLN typically keeps publishing the final point at 2~5 Hz. Re-latching it
+        every message would restart the in-place turn forever (the relative
+        heading is re-evaluated against the rotating robot), so near-identical
+        points are swallowed while alignment is in progress. A genuinely new
+        point, or a different requested heading, still cancels the alignment.
+        """
+        if not self.is_aligning_heading or self.heading_align_terminal_pos is None:
+            return False
+        if target_pos_w is None or len(target_pos_w) < 2:
+            return False
+
+        radius = max(float(self.base_goal_arrive_threshold), 0.10)
+        dist = float(np.linalg.norm(
+            np.array(target_pos_w[:2], dtype=float) -
+            np.array(self.heading_align_terminal_pos[:2], dtype=float)
+        ))
+        if dist > radius:
+            return False
+
+        if has_heading and target_yaw is not None and self.heading_align_target_yaw is not None:
+            yaw_diff = abs(math.atan2(
+                math.sin(float(target_yaw) - self.heading_align_target_yaw),
+                math.cos(float(target_yaw) - self.heading_align_target_yaw)
+            ))
+            if yaw_diff > self.terminal_heading_tol:
+                return False
+        return True
+
+    def _handle_single_goal_arrival(self, arrive_threshold=None):
+        """Complete a single goal, turning in place first if a heading was given.
+
+        Position arrival is checked by the caller. When ``goal_has_heading`` is
+        set, the same terminal alignment state machine used by global paths is
+        entered, so the 16-D policy (which cannot encode heading) still ends up
+        facing the requested direction. Goals without a heading keep the legacy
+        position-only behaviour.
+        """
+        was_relative = bool(self.goal_is_relative)
+        target_yaw = self.target_yaw_w
+        has_heading = bool(getattr(self, 'goal_has_heading', False))
+        if arrive_threshold is None:
+            arrive_threshold = float(self.arrive_goal_threshold)
+
+        if (getattr(self, 'enable_terminal_heading_align', False) and has_heading
+                and target_yaw is not None and self.robot_orientation_w is not None):
+            qw, qx, qy, qz = (float(v) for v in self.robot_orientation_w)
+            robot_yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+            yaw_err = math.atan2(
+                math.sin(float(target_yaw) - robot_yaw),
+                math.cos(float(target_yaw) - robot_yaw)
+            )
+
+            if abs(yaw_err) > self.terminal_heading_tol:
+                self._stop_robot()
+                self.is_aligning_heading = True
+                self.heading_align_target_yaw = float(target_yaw)
+                self.heading_align_terminal_pos = (
+                    list(self.robot_pos_w[:2]) if self.robot_pos_w is not None else None
+                )
+                self.heading_align_start_time = self.robot_odom_time
+                self.heading_align_stable_count = 0
+                self.heading_align_frame_id = None  # target_yaw_w is in world/odom frame
+                self.last_action = self._reset_last_action()
+                self.get_logger().info(
+                    '\033[93m' +
+                    f'[Goal] Position reached ({arrive_threshold:.2f}m), heading err='
+                    f'{math.degrees(yaw_err):.1f}° > {math.degrees(self.terminal_heading_tol):.1f}°. '
+                    'Turning in place to align with the goal heading.'
+                    '\033[0m'
+                )
+                return
+
+            reason = (
+                "Single goal reached and heading already aligned "
+                f"(err={math.degrees(abs(yaw_err)):.1f}°)"
+            )
+            self._finish_terminal_goal(reason=reason)
+            return
+
+        # No heading constraint (or alignment disabled): legacy position-only finish.
+        self._stop_robot()
+        self.target_pos_w = None
+        self.target_yaw_w = None
+        self.goal_has_heading = False
+        self.last_action = self._reset_last_action()
+        self.set_state(NavState.GOAL_REACHED, reason="Single goal reached")
+        if was_relative:
+            self.get_logger().info('VLN point reached: waiting for the next base-frame goal.')
+        else:
+            self.get_logger().info('Target reached: Target position reset, state -> GOAL_REACHED.')
+        self.set_state(NavState.IDLE, reason="Single goal reached reported, immediate transition to IDLE")
 
     def mission_control_callback(self, msg: String):
         """Process incoming /mission/control commands ("pause", "resume", "stop", "continue").
@@ -1293,6 +1389,8 @@ class NavigationPolicyNode(Node):
         self.heading_align_terminal_pos = None
         self.heading_align_start_time = None
         self.heading_align_stable_count = 0
+        self.heading_align_frame_id = None
+        self.goal_has_heading = False
         self.path_tracker.set_path(pts, terminal_yaw=terminal_yaw, frame_id=frame_id if frame_id else 'map')
         self.blocked_detector.reset(self.robot_odom_time, progress_s=0.0)
 
@@ -1404,6 +1502,7 @@ class NavigationPolicyNode(Node):
         if self.state in (NavState.ERROR, NavState.FAILED, NavState.STOPPED):
             self._stop_robot()
             self.is_aligning_heading = False
+            self.heading_align_frame_id = None
             # If in STOPPED state and path is present, keep blocked_detector window refreshed
             # so pausing does not accumulate stale stationary time into stall timeout
             if self.state == NavState.STOPPED and hasattr(self, 'blocked_detector') and hasattr(self, 'path_tracker') and self.path_tracker.has_path():
@@ -1418,6 +1517,8 @@ class NavigationPolicyNode(Node):
                 self.waypoint_manager.re_add_aborted_waypoint(self.target_pos_w)
             self.target_pos_w = None
             self.target_yaw_w = None
+            self.heading_align_frame_id = None
+            self.goal_has_heading = False
             self.path_tracker.clear()
             self.is_abort_goal = False
             self.last_action = self._reset_last_action()
@@ -1425,10 +1526,10 @@ class NavigationPolicyNode(Node):
             self.get_logger().info('Target aborted: State set to STOPPED.')
             return
 
-        # Check active terminal heading alignment phase
+        # Check active terminal heading alignment phase (global path or single goal)
         if self.is_aligning_heading:
-            tracking_frame = getattr(self.path_tracker, 'frame_id', 'map') if hasattr(self, 'path_tracker') else 'map'
-            self._handle_terminal_heading_alignment(frame_id=tracking_frame)
+            frame_id = getattr(self, 'heading_align_frame_id', None)
+            self._handle_terminal_heading_alignment(frame_id=frame_id)
             return
 
         # 2) Segmented Path tracking logic (lookahead carrot point & blocked detection)
@@ -1482,6 +1583,7 @@ class NavigationPolicyNode(Node):
                         self.heading_align_terminal_pos = list(terminal_pt[:2]) if terminal_pt else list(robot_xy)
                         self.heading_align_start_time = self.robot_odom_time
                         self.heading_align_stable_count = 0
+                        self.heading_align_frame_id = getattr(self.path_tracker, 'frame_id', 'map')
                         self.path_tracker.clear()
                         self.target_pos_w = None
                         self.target_yaw_w = None
@@ -1566,22 +1668,11 @@ class NavigationPolicyNode(Node):
             )
             is_arrived = self._check_goal_reached(
                 self.target_pos_w, self.robot_pos_w, self.target_yaw_w, self.robot_orientation_w,
-                arrive_threshold=arrive_threshold
+                arrive_threshold=arrive_threshold,
+                require_heading=False
             )
             if is_arrived:
-                was_relative = self.goal_is_relative
-                self._stop_robot()
-                self.target_pos_w = None
-                self.target_yaw_w = None
-                self.last_action = self._reset_last_action()
-                self.set_state(NavState.GOAL_REACHED, reason="Single goal reached")
-                if was_relative:
-                    # Stay in VLN mode: the next base-frame point restarts
-                    # navigation; the robot remains stopped until then.
-                    self.get_logger().info('VLN point reached: waiting for the next base-frame goal.')
-                else:
-                    self.get_logger().info('Target reached: Target position reset, state -> GOAL_REACHED.')
-                self.set_state(NavState.IDLE, reason="Single goal reached reported, immediate transition to IDLE")
+                self._handle_single_goal_arrival(arrive_threshold=arrive_threshold)
                 return
 
         # 3) Joystick timeout logic
@@ -2028,7 +2119,7 @@ class NavigationPolicyNode(Node):
             return True
 
     def _check_goal_reached(self, target_pos_w, robot_pos_w, target_yaw_w=None, robot_orientation_w=None,
-                            arrive_threshold=None):
+                            arrive_threshold=None, require_heading=True):
         """Check if robot has arrived at the goal.
 
         Args:
@@ -2037,6 +2128,9 @@ class NavigationPolicyNode(Node):
             target_yaw_w: Target yaw heading in world frame (radians)
             robot_orientation_w: Robot orientation quaternion [w, x, y, z]
             arrive_threshold: Optional arrival radius override (m)
+            require_heading: Legacy heading gate for heading-aware policies.
+                Single goals set this to False and perform explicit in-place
+                alignment after position arrival instead.
 
         Returns:
             True if arrived, False otherwise
@@ -2049,7 +2143,8 @@ class NavigationPolicyNode(Node):
         if dist > threshold:
             return False
 
-        if getattr(self.model, 'has_heading', False) and target_yaw_w is not None and robot_orientation_w is not None:
+        if (require_heading and getattr(self.model, 'has_heading', False)
+                and target_yaw_w is not None and robot_orientation_w is not None):
             qw, qx, qy, qz = robot_orientation_w
             robot_yaw = np.arctan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
             yaw_diff = abs((target_yaw_w - robot_yaw + np.pi) % (2.0 * np.pi) - np.pi)
@@ -2060,7 +2155,8 @@ class NavigationPolicyNode(Node):
                 )
                 return False
 
-        self.get_logger().info(f'Arrived at the goal position and heading. Distance: {dist:.3f}m <= {threshold:.3f}m')
+        suffix = " and heading" if require_heading else " (heading handled after arrival)"
+        self.get_logger().info(f'Arrived at the goal position{suffix}. Distance: {dist:.3f}m <= {threshold:.3f}m')
         return True
 
     def _is_base_frame_goal(self, frame_id: str) -> bool:
@@ -2111,21 +2207,35 @@ class NavigationPolicyNode(Node):
         robot_ori = np.array(self.robot_orientation_w, dtype=np.float32)[np.newaxis]
         p_w = transform_points(p_b[np.newaxis], robot_pos, robot_ori)[0]
 
-        self.target_pos_w = [float(p_w[0]), float(p_w[1]), float(p_w[2])]
-        self.last_target_pos = list(self.target_pos_w)
+        goal_pos = [float(p_w[0]), float(p_w[1]), float(p_w[2])]
 
         # Heading: relative yaw offset applied on top of the current robot yaw.
         q = msg.pose.orientation
         norm_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+        goal_has_heading = norm_sq > 0.5
         qw, qx, qy, qz = self.robot_orientation_w
         robot_yaw = np.arctan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
-        if norm_sq > 0.5:
+        if goal_has_heading:
             rel_yaw = np.arctan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
             target_yaw = robot_yaw + rel_yaw
             target_yaw = float(np.arctan2(np.sin(target_yaw), np.cos(target_yaw)))
         else:
             target_yaw = float(robot_yaw)
+
+        if self._is_repeated_goal_during_alignment(goal_pos, target_yaw, goal_has_heading):
+            # Keep turning to the already latched heading; merely refresh the
+            # watchdog timestamp so the stream is not mistaken for a stale one.
+            self.last_goal_rx_time = time.time()
+            self.get_logger().info(
+                '[VLN] Repeated final goal ignored while aligning heading.',
+                throttle_duration_sec=1.0
+            )
+            return
+
+        self.target_pos_w = goal_pos
+        self.last_target_pos = list(goal_pos)
         self.target_yaw_w = target_yaw
+        self.goal_has_heading = goal_has_heading
 
         self.goal_is_relative = True
         self.last_goal_rx_time = time.time()
@@ -2137,6 +2247,7 @@ class NavigationPolicyNode(Node):
         self.heading_align_terminal_pos = None
         self.heading_align_start_time = None
         self.heading_align_stable_count = 0
+        self.heading_align_frame_id = None
         if self.user_pause_latched:
             # A manual stop (B / motion disable / mission pause) must not be
             # overridden by the next goal of a continuously publishing VLN.
@@ -2190,10 +2301,6 @@ class NavigationPolicyNode(Node):
             )
             return
 
-        # Absolute goal: leave VLN streaming mode.
-        self.goal_is_relative = False
-        self.last_goal_rx_time = None
-
         # If the received goal z is zero or very close to zero, use the robot's current z
         goal_z = msg.pose.position.z
         if abs(goal_z) < 1e-3:
@@ -2202,25 +2309,40 @@ class NavigationPolicyNode(Node):
                 goal_z = self.robot_pos_w[2]
             else:
                 self.get_logger().warn('Robot position not available, using received z for target.')
-        self.target_pos_w = [
+        goal_pos = [
             msg.pose.position.x,
             msg.pose.position.y,
             goal_z
         ]
-        # Store as last target
-        self.last_target_pos = list(self.target_pos_w)
+        # State fields are assigned after the duplicate-alignment check below.
 
         # Parse target orientation
         q = msg.pose.orientation
         norm_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
-        if norm_sq > 0.5:
-            self.target_yaw_w = np.arctan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        goal_has_heading = norm_sq > 0.5
+        if goal_has_heading:
+            target_yaw = np.arctan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         else:
             if self.robot_orientation_w is not None:
                 qw, qx, qy, qz = self.robot_orientation_w
-                self.target_yaw_w = np.arctan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+                target_yaw = np.arctan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
             else:
-                self.target_yaw_w = 0.0
+                target_yaw = 0.0
+
+        if self._is_repeated_goal_during_alignment(goal_pos, target_yaw, goal_has_heading):
+            self.get_logger().info(
+                'Repeated goal ignored while aligning heading.',
+                throttle_duration_sec=1.0
+            )
+            return
+
+        # Absolute goal: leave VLN streaming mode.
+        self.goal_is_relative = False
+        self.last_goal_rx_time = None
+        self.target_pos_w = goal_pos
+        self.last_target_pos = list(goal_pos)
+        self.target_yaw_w = target_yaw
+        self.goal_has_heading = goal_has_heading
 
         dist = np.linalg.norm(np.array(self.target_pos_w[:2]) - np.array(self.robot_pos_w[:2])) if self.robot_pos_w is not None else -1.0
         robot_pos_str = f"[{self.robot_pos_w[0]:.2f}, {self.robot_pos_w[1]:.2f}, {self.robot_pos_w[2]:.2f}]" if self.robot_pos_w else "N/A"
@@ -2231,6 +2353,7 @@ class NavigationPolicyNode(Node):
         self.heading_align_terminal_pos = None
         self.heading_align_start_time = None
         self.heading_align_stable_count = 0
+        self.heading_align_frame_id = None
         self.set_state(NavState.RUNNING, reason="Single goal received")
         self.get_logger().info(
             '\033[92m' +

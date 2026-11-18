@@ -4,7 +4,6 @@
 > 目标：上层为 VLN 模型，本模块**只做点的跟随**——VLN 在**现有** `/goal_pose` 话题上发布“相对机器人 base 的位置点”，SRU 负责跟随；VLN 判定到点后停止发点，SRU 完成最后一个点（10 cm 内）后刹停并等待下一个点。
 > 不新增任何输入话题、不新增桥接节点、不走 RViz 下点；里程计照常使用（Super-LIO `/lio/robo/odom`，无地图依赖）。
 > 平台：Unitree Go2W（Jetson Orin DevKit / Ubuntu 22.04 / ROS 2 Humble）｜深度相机：**Intel RealSense D435i**（本项目不涉及 ZED）
-> 机载接入：`ssh unitree@192.168.123.18`（当前部署主机；旧的 `agile@192.168.123.111` / `10.3.42.161` 地址已不再使用）
 > 仓库范围：仅含局部 SRU 模块代码（`rl_nav_controller` 控制器整包，含仅启动 SRU 节点的 `sru_local.launch.py`；+ `sru_ws/setup_sru.bash` 启动环境脚本）与默认 ONNX 模型，**不含任何全局导航代码**。旧版 `sru_ws/start_local_sru.sh` 仅作历史保留，当前部署不再使用。
 
 ---
@@ -97,6 +96,15 @@ p_world = R(robot_yaw/pitch/roll) * p_base + p_robot
 因此如果持续发布**同一个相对点**（如恒定的“车头前方 1.2 m”），目标会随车前进，机器人会持续行走——这是相对坐标的语义决定的。需要到点停止时，VLN 应在到达后发布接近当前机器人位置的点或停止发布。
 
 **可选的“无新点”看门狗**：`goal_stream_timeout` 默认 **0（关闭）**。如需上游长时间断流时兜底刹停，可设为 2~3 倍发点周期；超时后进入 `STOPPED`，新点到达自动恢复 `RUNNING`。
+
+### 3.6 到点后原地朝向对齐（VLN 目标点）
+
+当 `/goal_pose`（含 base 相对点）携带有效 orientation（四元数范数 > 0.5）时，SRU 在进入 10 cm 位置到点半径后**不再立即上报 `goal_reached`**，而是原地旋转，使机身朝向与 `target_yaw` 对齐（默认容差 15°，连续 2 帧稳定后上报）。orientation 全零/范数≈0 的点保持原有“只跟点”行为，到达后立即刹停上报。
+
+相关 ROS 2 参数（`rl_nav_controller` 节点）：
+- `enable_terminal_heading_align`（默认 true）
+- `terminal_heading_tol`（默认 0.26 rad ≈ 15°）
+- `terminal_heading_kp` / `terminal_heading_deadband` / `terminal_heading_min_vel` / `terminal_heading_max_vel`
 
 ### 3.4 手动暂停优先
 
