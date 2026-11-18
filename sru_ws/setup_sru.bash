@@ -47,9 +47,16 @@ _sru_setup_main() {
     install_setup="$build_ws/install/setup.bash"
     launch_file="$build_ws/install/rl_nav_controller/share/rl_nav_controller/launch/sru_local.launch.py"
 
-    ros_setup="${ROS_SETUP:-/opt/ros/humble/setup.bash}"
-    if [ ! -f "$ros_setup" ]; then
-        echo "SRU setup: 找不到 ROS 2 环境：$ros_setup（可用 ROS_SETUP 指定）" >&2
+    ros_setup="${ROS_SETUP:-}"
+    if [ -z "$ros_setup" ] || [ ! -f "$ros_setup" ]; then
+        for candidate in /opt/ros/humble/setup.bash /opt/ros/iron/setup.bash /opt/ros/jazzy/setup.bash /opt/ros/foxy/setup.bash /opt/ros/*/setup.bash; do
+            [ -f "$candidate" ] || continue
+            ros_setup="$candidate"
+            break
+        done
+    fi
+    if [ -z "$ros_setup" ] || [ ! -f "$ros_setup" ]; then
+        echo "SRU setup: 找不到 ROS 2 环境（默认 /opt/ros/humble/setup.bash 不存在；可用 ROS_SETUP 指定，例如 ROS_SETUP=/opt/ros/foxy/setup.bash）" >&2
         return 1
     fi
     # shellcheck source=/dev/null
