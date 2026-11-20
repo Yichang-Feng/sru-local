@@ -1,10 +1,28 @@
-# VLN 相对 base 目标点接入规范
+# SRU 局部导航：单点跟随 / 全局路径结合
 
-> 适用对象：上层 VLN（Vision-Language-Navigation）模块开发者。
-> 目标：上层为 VLN 模型，本模块**只做点的跟随**——VLN 在**现有** `/goal_pose` 话题上发布“相对机器人 base 的位置点”，SRU 负责跟随；VLN 判定到点后停止发点，SRU 完成最后一个点（10 cm 内）后刹停并等待下一个点。
-> 不新增任何输入话题、不新增桥接节点、不走 RViz 下点；里程计照常使用（Super-LIO `/lio/robo/odom`，无地图依赖）。
-> 平台：Unitree Go2W（Jetson Orin DevKit / Ubuntu 22.04 / ROS 2 Humble）｜深度相机：**Intel RealSense D435i**（本项目不涉及 ZED）
-> 仓库范围：仅含局部 SRU 模块代码（`rl_nav_controller` 控制器整包，含仅启动 SRU 节点的 `sru_local.launch.py`；+ `sru_ws/setup_sru.bash` 启动环境脚本）与默认 ONNX 模型，**不含任何全局导航代码**。旧版 `sru_ws/start_local_sru.sh` 仅作历史保留，当前部署不再使用。
+> 适用对象：需要在 Go2W 上部署 SRU 局部导航的开发者，以及上层 VLN / 全局规划模块开发者。
+> 仓库范围：`go2w_nav_ros2_ws/src/rl_nav_controller` 完整控制器 + `sru_ws/` 启动脚本 + 默认 ONNX 模型。**全局规划器本体不在本仓库**，由团队元仓库的其他模块提供；本仓库只通过标准 topic 与它协作。
+> 平台：Unitree Go2W（Jetson Orin / Ubuntu 22.04 / ROS 2 Humble）；深度相机默认 RealSense D435i，可用 `depth_topic` 切到 ZED。
+> 推送地址：`git@github.com:Yichang-Feng/sru-local.git`（个人）、`git@github.com:agile-nav/sru-local.git`（团队）。
+
+---
+
+## 0. 两种运行模式（同一个 `main` 分支）
+
+| 模式 | launch / 脚本 | 入口 | 目标来源 | 说明 |
+|:---|:---|:---|:---|:---|
+| 单点跟随（VLN） | `sru_local.launch.py` / `start_local_sru.sh` | `rl_nav_controller` | `/goal_pose`，支持 `base_link` 相对点 | 不涉及全局规划；10 cm 到点；本README §1~§4 详述 |
+| 全局路径结合 | `sru_global.launch.py` / `start_global_sru.sh` | `rl_nav_controller_stairs` | `/global_path` + `/mission/control` | 前瞻胡萝卜点、分段到点上报、上下楼梯门控、终点转向对齐 |
+
+两种模式共享同一套安全核心：`/motion_enabled` 的 `VOLATILE` 订阅、B 键暂停锁存、`stopped` 只能由 A/`resume` 退出、暂停期间停滞检测冻结。差异只在入口、launch 参数和配置文件，因此**不需要拆成长久分支**；实验性功能用短期 `feature/*` 分支开发后合回 `main`。
+
+```bash
+# 单点跟随
+./sru_ws/start_local_sru.sh
+
+# 全局路径结合（全局规划器/定位/相机/底盘桥由其他模块启动）
+./sru_ws/start_global_sru.sh
+```
 
 ---
 
@@ -148,9 +166,10 @@ p_world = R(robot_yaw/pitch/roll) * p_base + p_robot
 | 仓库内路径 | 作用 |
 |:---|:---|
 | `go2w_nav_ros2_ws/src/rl_nav_controller/`（整包） | 控制器源码 + `deployment_policies/` 下随仓库提交的 ONNX 模型（`vae_encoder.onnx`、`nav_policy.onnx`） |
-| `sru_ws/start_local_sru.sh`、`stop_local_sru.sh` | 旧版一键启动/停止脚本，**当前部署不再使用**，仅作历史保留 |
+| `sru_ws/start_local_sru.sh`、`stop_local_sru.sh` | 单点跟随模式启动 / 停止脚本 |
+| `sru_ws/start_global_sru.sh` | 全局路径结合模式启动脚本（只启动 SRU 控制器，其余组件由元仓库提供） |
 | `sru_ws/realsense_nav_override.yaml` | 相机参数覆盖配置（供相机模块使用） |
-| `sru_ws/setup_sru.bash` | 单条 `source` 配置 SRU 环境（自动编译/加载正确工作空间），供 `sru_local.launch.py` 使用 |
+| `sru_ws/setup_sru.bash` | 单条 `source` 配置 SRU 环境（自动编译/加载正确工作空间），供两种模式的 launch 使用 |
 
 > 启动脚本会按自身位置推导仓库根目录（`<repo>/sru_ws/ → <repo>/`），自动找到控制器源码与本仓库编译出的 install 工作空间，**无需手动修改路径**。
 
@@ -158,7 +177,7 @@ p_world = R(robot_yaw/pitch/roll) * p_base + p_robot
 
 ### 5.2 拉取代码
 
-> 仓库同时推送到 `git@github.com:Yichang-Feng/sru-local.git`（个人）与 `git@github.com:agile-nav/sru-local.git`（团队），内容一致。下文以个人仓库为例；元仓库 manifest 若仍使用团队地址，无需修改。
+> 当前开发先推送到个人仓库 `git@github.com:Yichang-Feng/sru-local.git`；团队仓库 `git@github.com:agile-nav/sru-local.git` 可能滞后。元仓库 manifest 若使用团队地址，需同步后再切换。下文以个人仓库为例。
 
 **方式 A：经团队元仓库（推荐）**。把元仓库目录（含 `agile_nav.repos`，如 `~/agile_nav_ws`）中的 `src/sru-local` 条目写成：
 
@@ -253,7 +272,7 @@ ros2 launch rl_nav_controller sru_local.launch.py base_goal_arrive_threshold:=0.
 | `goal_frame_mode` | `base` | `base`=所有 `/goal_pose` 按相对 base 的点处理（VLN）；`auto`=按 frame_id 判别；`world`=全部按世界绝对点 |
 | `goal_stream_timeout` | `0.0` | “无新点”看门狗（s），`0`=关闭，仅按位置到点 |
 | `base_goal_arrive_threshold` | `0.10` | VLN 相对点的位置到点半径（m） |
-| `depth_topic` | `/camera/depth/image_rect_raw` | 深度图像话题（RealSense D435i） |
+| `depth_topic` | `/camera/camera/depth/image_rect_raw` | 深度图像话题（RealSense D435i） |
 | `min_depth` / `max_depth` | `0.15` / `10.0` | 有效深度范围（m） |
 | `odom_topic` | `/lio/robo/odom` | 里程计话题 |
 | `cmd_vel_topic` | `/cmd_vel` | 速度指令输出话题 |
@@ -267,7 +286,7 @@ ros2 launch rl_nav_controller sru_local.launch.py base_goal_arrive_threshold:=0.
 | 话题 | 类型 | 必需 | 说明 |
 |:---|:---|:---:|:---|
 | `/lio/robo/odom` | `nav_msgs/msg/Odometry` | **是** | 里程计（Super-LIO，`frame_id: world`）。相对点→世界点转换与 10 cm 到点判定均依赖它；未就绪时收到的相对点会被忽略（日志提示） |
-| `/camera/depth/image_rect_raw` | `sensor_msgs/msg/Image` | **是** | RealSense D435i rectified 深度图（640×480@15Hz），策略推理输入；深度流丢失 >2 s 会刹停并进入 `error`（msgs=`camera_lost`） |
+| `/camera/camera/depth/image_rect_raw` | `sensor_msgs/msg/Image` | **是** | RealSense D435i rectified 深度图（640×480@15Hz），策略推理输入；深度流丢失 >2 s 会刹停并进入 `error`（msgs=`camera_lost`） |
 | `/goal_pose` | `geometry_msgs/msg/PoseStamped` | **是**（VLN） | VLN 下点话题；`base` 模式下所有点均按相对 base 处理 |
 | `/motion_enabled` | `std_msgs/msg/Bool` | 可选 | 底盘运动门：`False`→立即刹停并保持，`True`→恢复。节点启动时自动发 `True`（`auto_unlock_bridge=true`），该话题双向同语义 |
 | `/rsl_joy` | `sensor_msgs/msg/Joy` | 可选 | 手柄 A/B 键（go2w_bridge 发布）：B=刹停，A=启动/恢复 |

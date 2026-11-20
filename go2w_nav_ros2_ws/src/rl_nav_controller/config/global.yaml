@@ -1,0 +1,30 @@
+# SRU 全局路径结合模式参数（/global_path + 前瞻 + 楼梯门控）
+# 用法：ros2 run rl_nav_controller rl_nav_controller_stairs --ros-args --params-file config/global.yaml
+rl_nav_controller:
+  ros__parameters:
+    path_topic: /global_path
+    stop_topic: /mission/control
+    status_topic: /local_planner/status
+    status_msgs_format: list
+    report_failure: false
+    cmd_vel_topic: /cmd_vel
+    start_navi_topic: /startNavi
+    motion_enable_topic: /motion_enabled
+    odom_topic: /lio/robo/odom
+    depth_topic: /camera/camera/depth/image_rect_raw
+    min_depth: 0.25
+    max_depth: 10.0
+    auto_unlock_bridge: true
+    lookahead_distance: 2.0
+    enable_adaptive_lookahead: true
+    adaptive_mode: both
+    switch_mode: corner_dist
+    corner_switch_thresh_deg: 25.0
+    corner_switch_margin: 0.25
+    segment_arrive_threshold: 0.20
+    blocked_timeout: 4.0
+    goal_reached_timeout: 1.0
+    enable_stairs_mode: true
+    stair_lookahead_dist: 0.40
+    stair_up_lookahead_dist: 0.45
+    terminal_align_enter_dist: 0.20

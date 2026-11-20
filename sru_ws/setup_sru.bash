@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# 一行 source 即可让 `ros2 launch rl_nav_controller sru_local.launch.py` 可用。
-#
-# 用法：
+# 一行 source 即可让两种模式的 launch 都可用：
 #   source <仓库>/sru_ws/setup_sru.bash
-#   ros2 launch rl_nav_controller sru_local.launch.py
+#   ros2 launch rl_nav_controller sru_local.launch.py   # 单点/VLN 跟随
+#   ros2 launch rl_nav_controller sru_global.launch.py  # 全局路径 + 前瞻 + 楼梯
 #
 # 行为：
 #   1. source ROS 2 Humble（可用 ROS_SETUP 覆盖）与可选依赖环境；
@@ -126,7 +125,7 @@ _sru_setup_main() {
         return 1
     fi
 
-    echo "SRU ready: ros2 launch rl_nav_controller sru_local.launch.py"
+    echo "SRU ready: ros2 launch rl_nav_controller sru_local.launch.py | sru_global.launch.py"
 }
 
 _sru_setup_main "$@"

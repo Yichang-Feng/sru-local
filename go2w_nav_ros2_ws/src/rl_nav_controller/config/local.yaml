@@ -1,0 +1,14 @@
+# SRU 单点跟随模式参数（VLN /goal_pose）
+# 用法：ros2 run rl_nav_controller rl_nav_controller --ros-args --params-file config/local.yaml
+rl_nav_controller:
+  ros__parameters:
+    goal_frame_mode: base
+    base_goal_arrive_threshold: 0.10
+    goal_stream_timeout: 0.0
+    depth_topic: /camera/camera/depth/image_rect_raw
+    min_depth: 0.15
+    max_depth: 10.0
+    odom_topic: /lio/robo/odom
+    cmd_vel_topic: /cmd_vel
+    motion_enable_topic: /motion_enabled
+    auto_unlock_bridge: true
