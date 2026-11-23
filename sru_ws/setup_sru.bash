@@ -6,15 +6,15 @@
 #
 # 行为：
 #   1. source ROS 2 Humble（可用 ROS_SETUP 覆盖）与可选依赖环境；
-#   2. 若 rl_nav_controller 未编译 / 是旧机器拷来的 Python 3.8 产物 / 缺少
-#      sru_local.launch.py，则仅在检测到时就地重建该包（不编译整个工作空间）；
+#   2. 仅当 rl_nav_controller 产物缺失时自动补建一次；平时 source 不做源码检测、
+#      不编译。改完代码后显式执行 `SRU_BUILD=1 source ...` 重编该包；
 #   3. source 正确的 install/setup.bash，并校验 launch 文件可见。
 #
 # 可选环境变量：
 #   ROS_SETUP           ROS 2 setup.bash 路径，默认 /opt/ros/humble/setup.bash
 #   SRU_BUILD_WS        强制指定编译/加载的工作空间（默认：元仓库根目录，
 #                       独立 clone 时用仓库内 go2w_nav_ros2_ws）
-#   SRU_FORCE_BUILD=1   即使已编译也强制重建 rl_nav_controller
+#   SRU_BUILD=1         强制重建 rl_nav_controller（旧名 SRU_FORCE_BUILD 仍可用）
 #   SRU_PYTHON_DEPS     额外 prepend 到 PYTHONPATH 的目录（如 onnxruntime 隔离安装）
 #   UNITREE_SETUP       宇树 DDS 环境脚本，存在则自动 source
 
@@ -80,18 +80,12 @@ _sru_setup_main() {
         return 1
     fi
 
-    # 仅在产物缺失/过期时重建，避免每次 source 都跑 colcon
-    local need_build=0 stamp_file
-    stamp_file="$build_ws/install/rl_nav_controller/.sru_setup_stamp"
-    if [ "${SRU_FORCE_BUILD:-0}" = "1" ]; then
+    # 不在每次 source 时扫描/比较源码：改完代码后显式 SRU_BUILD=1 重编即可。
+    # 只有产物完全缺失时才自动补建一次，避免新机器首次 source 无 install 可用。
+    local need_build=0
+    if [ "${SRU_BUILD:-0}" = "1" ] || [ "${SRU_FORCE_BUILD:-0}" = "1" ]; then
         need_build=1
     elif [ ! -f "$install_setup" ] || [ ! -f "$launch_file" ]; then
-        need_build=1
-    elif grep -q 'python3\.8' "$build_ws/install/rl_nav_controller/share/rl_nav_controller/hook/pythonpath.sh" 2>/dev/null; then
-        need_build=1
-    elif [ ! -f "$stamp_file" ]; then
-        need_build=1
-    elif find "$repo_root/go2w_nav_ros2_ws/src/rl_nav_controller" -type f -newer "$stamp_file" -print -quit 2>/dev/null | grep -q .; then
         need_build=1
     fi
 
@@ -104,7 +98,6 @@ _sru_setup_main() {
         # 旧机器拷来的 build/install 带 Python 3.8 元数据，必须整体替换该包产物
         rm -rf "$build_ws/build/rl_nav_controller" "$build_ws/install/rl_nav_controller"
         ( cd "$build_ws" && colcon build --packages-select rl_nav_controller --symlink-install ) || return 1
-        touch "$stamp_file" 2>/dev/null || true
     fi
 
     # 先加载其余工作空间，再加载 SRU 所在工作空间，保证 rl_nav_controller 不被旧版本覆盖

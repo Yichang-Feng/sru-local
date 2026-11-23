@@ -208,9 +208,15 @@ git clone git@github.com:Yichang-Feng/sru-local.git
 
 ### 5.3 编译（无需同步）
 
-日常启动只需 `source sru_ws/setup_sru.bash`，它会在需要时自动执行下面的编译；本节供手动控制编译过程。
+日常启动只 `source sru_ws/setup_sru.bash` 加载环境，**不会检测或编译**；改完代码后显式重编一次：
 
-`rl_nav_controller` 在本仓库内嵌套于 `go2w_nav_ros2_ws/src/`；可在该子工作空间手动编译：
+```bash
+SRU_BUILD=1 source sru_ws/setup_sru.bash   # 等价于在 build_ws 根目录执行下面的 colcon build
+```
+
+（仅在 install 产物完全缺失时，`setup_sru.bash` 会自动补建一次。）
+
+`rl_nav_controller` 在本仓库内嵌套于 `go2w_nav_ros2_ws/src/`；也可手动编译：
 
 ```bash
 WS=~/agile_nav_ws                 # 元仓库目录（含 agile_nav.repos；路径按实际调整）
@@ -222,7 +228,7 @@ colcon build --packages-select rl_nav_controller --symlink-install   # 模型随
 cd $WS && colcon build
 ```
 
-> 元仓库布局下，`setup_sru.bash` 会在 `<meta>` 根目录执行同样的 `colcon build --packages-select rl_nav_controller --symlink-install`（colcon 能发现嵌套包），无需手动切到子工作空间。随后按“其他工作空间 → SRU 工作空间”的顺序 source，保证 `rl_nav_controller` 不被旧版本覆盖。
+> 元仓库布局下，`SRU_BUILD=1 source sru_ws/setup_sru.bash` 会在 `<meta>` 根目录执行同样的 `colcon build --packages-select rl_nav_controller --symlink-install`（colcon 能发现嵌套包），无需手动切到子工作空间。随后按“其他工作空间 → SRU 工作空间”的顺序 source，保证 `rl_nav_controller` 不被旧版本覆盖。
 
 > 若车端是全新机器（尚无 `~/go2w_nav_ros2_ws`）：Super-LIO、`go2w_bridge` 与 livox 激光雷达驱动不在本仓库内（属于团队全局导航部署 / `sru-navigation` 仓库），需先在机载获得并编译，再执行上述第 3 步；另外 `realsense2_camera` 也不在本仓库内，需机载预装（`sudo apt install ros-humble-realsense2-camera`）。
 
@@ -258,7 +264,7 @@ ros2 launch rl_nav_controller sru_local.launch.py  # 默认即 VLN 模式
 ros2 launch rl_nav_controller sru_local.launch.py base_goal_arrive_threshold:=0.15 goal_stream_timeout:=1.5
 ```
 
-`setup_sru.bash` 会自动 source ROS 2、元仓库/依赖工作空间，并在 `rl_nav_controller` 未编译、缺少 `sru_local.launch.py` 或残留旧机器 Python 3.8 产物时，**只重建这一个包**（`colcon build --packages-select rl_nav_controller --symlink-install`）。已编译且版本正确时不会再触发编译。手动 `source <build_ws>/install/setup.bash` 再 launch 也等价；`SRU_FORCE_BUILD=1` 可强制重建。
+`setup_sru.bash` 只负责 source ROS 2 与元仓库/依赖工作空间、加载 `rl_nav_controller` 的 install，**每次 source 都不做源码检测、不编译**（仅当 install 产物完全缺失时补建一次）。改完代码后执行 `SRU_BUILD=1 source <仓库>/sru_ws/setup_sru.bash` 重编这一个包，或按 §5.3 手动 `colcon build`；手动 `source <build_ws>/install/setup.bash` 再 launch 也等价。
 
 > 前置条件：系统 Python（默认 `/usr/bin/python3`）需要 `onnxruntime`。若装在其他位置，用 `SRU_PYTHON_DEPS=/path/to/site-packages` 指定；`ROS_SETUP`、`SRU_BUILD_WS`、`SRU_PYTHON` 也可按需覆盖。策略输入（定位/深度/底盘桥）不由此 launch 启动，需另行运行。
 
