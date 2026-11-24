@@ -67,7 +67,7 @@ def generate_launch_description():
     # 前瞻 / 跟踪 / 楼梯
     # ------------------------------------------------------------------
     lookahead_distance_arg = DeclareLaunchArgument(
-        'lookahead_distance', default_value='2.0', description='固定前瞻距离 (m)')
+        'lookahead_distance', default_value='1.0', description='固定前瞻距离 (m)')
     enable_adaptive_lookahead_arg = DeclareLaunchArgument(
         'enable_adaptive_lookahead', default_value='true', description='启用动态前瞻')
     adaptive_mode_arg = DeclareLaunchArgument(

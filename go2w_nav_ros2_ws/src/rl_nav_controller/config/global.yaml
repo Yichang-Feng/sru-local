@@ -15,7 +15,7 @@ rl_nav_controller:
     min_depth: 0.25
     max_depth: 10.0
     auto_unlock_bridge: true
-    lookahead_distance: 2.0
+    lookahead_distance: 1.0
     enable_adaptive_lookahead: true
     adaptive_mode: both
     switch_mode: corner_dist

@@ -49,14 +49,14 @@ SRU 的典型数据链为：
 2. Global Planner 根据起点、目标和静态三维地形生成 `/global_path`。
 3. SRU 用路径累计弧长更新机器人进度，取机器人前方一定距离处的路径点作为局部目标。
 4. 转弯、狭窄通道或楼梯区域缩短前瞻距离，使机器人严格贴近路径。
-5. 平地逐步恢复至最大 2.0 m 前瞻，以提高速度、预留障碍物响应空间并减少路径左右摆动。
+5. 平地逐步恢复至最大 1.0 m 前瞻，以提高速度、预留障碍物响应空间并减少路径左右摆动。
 6. SRU 到达该任务点后上报 `/local_planner/status`，Task Manager 完成该点并下发下一点。
 
 当前关键默认值：
 
 | 参数 | 当前值/行为 | 来源 |
 |---|---:|---|
-| 最大前瞻距离 `lookahead_max` | 2.0 m | `rl_nav_controller_adaptive.py`、`config/global.yaml` |
+| 最大前瞻距离 `lookahead_max` | 1.0 m | `rl_nav_controller_adaptive.py`、`config/global.yaml` |
 | 最小前瞻距离 `lookahead_min` | 0.4 m | `rl_nav_controller_adaptive.py` |
 | 自适应输入 | 路径曲率 + 局部通道宽度 | `adaptive_mode: both` |
 | 转弯切换规则 | 到下一弯角的距离 `corner_dist` | `switch_mode: corner_dist` |
