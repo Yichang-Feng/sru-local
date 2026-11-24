@@ -107,10 +107,14 @@ class LearningModel:
         # Determine available execution providers
         available_providers = ort.get_available_providers()
 
-        # Prefer CUDA if available, otherwise use CPU
+        # Prefer CUDA, then TensorRT (Jetson wheels often expose only TensorRT),
+        # otherwise CPU.
         if 'CUDAExecutionProvider' in available_providers:
             providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
             print('\033[92m' + 'Using device: CUDA (ONNX Runtime)' + '\033[0m')
+        elif 'TensorrtExecutionProvider' in available_providers:
+            providers = ['TensorrtExecutionProvider', 'CPUExecutionProvider']
+            print('\033[92m' + 'Using device: TensorRT (ONNX Runtime)' + '\033[0m')
         else:
             providers = ['CPUExecutionProvider']
             print('\033[93m' + 'Using device: CPU (ONNX Runtime)' + '\033[0m')
@@ -118,7 +122,8 @@ class LearningModel:
         # Session options for optimization
         sess_options = ort.SessionOptions()
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        sess_options.intra_op_num_threads = 4
+        # CPU 推理时少占线程，避免和 Super-LIO/相机/录包抢 CPU
+        sess_options.intra_op_num_threads = 4 if providers[0] != 'CPUExecutionProvider' else 2
 
         # Load ONNX models
         self.preprocess_session = ort.InferenceSession(

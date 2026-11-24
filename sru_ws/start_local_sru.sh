@@ -456,6 +456,87 @@ echo -e "${YELLOW}[提示] 当看到 'First odometry message received, odom is r
 echo -e "${GREEN}>>> 手柄操作: [A] 启动/恢复导航  |  [B] 暂停刹停${NC}"
 echo -e "${CYAN}================================================================${NC}\n"
 
+# --- onnxruntime / Python 环境预检 (策略节点依赖: rclpy + onnxruntime) ---
+# 优先使用带 CUDA/TensorRT EP 的解释器；Jetson 上默认从 NVIDIA 索引安装 onnxruntime-gpu。
+CTRL_PYTHON=""
+_setup_log="/tmp/sru_onnx_setup.log"
+
+ONNX_PIP_INDEX_URL="${ONNX_PIP_INDEX_URL:-}"
+if [ -z "$ONNX_PIP_INDEX_URL" ] && [ "$(uname -m)" = "aarch64" ]; then
+    ONNX_PIP_INDEX_URL="https://pypi.jetson-ai-lab.dev/jp6/cu126"
+fi
+
+python_env_ok() {
+    "$1" -c "import rclpy, onnxruntime" >/dev/null 2>&1
+}
+python_has_gpu_ep() {
+    "$1" -c "import onnxruntime as o,sys; p=o.get_available_providers(); sys.exit(0 if ('CUDAExecutionProvider' in p or 'TensorrtExecutionProvider' in p) else 1)" >/dev/null 2>&1
+}
+onnx_device() {
+    "$1" -c "import onnxruntime as o; p=o.get_available_providers(); print('CUDA' if 'CUDAExecutionProvider' in p else ('TensorRT' if 'TensorrtExecutionProvider' in p else 'CPU'))" 2>/dev/null || echo '?'
+}
+_onnx_index_args() {
+    if [ -n "$ONNX_PIP_INDEX_URL" ]; then
+        printf '%s\n' "--extra-index-url" "$ONNX_PIP_INDEX_URL"
+    fi
+}
+
+find_controller_python() {
+    if python_env_ok python3 && python_has_gpu_ep python3; then
+        CTRL_PYTHON="python3"
+        return 0
+    fi
+    local venv
+    for venv in "$HOME/ros2_onnx/bin/python" "${SCRIPT_DIR}/onnx_venv/bin/python" "$HOME/sru_onnx_venv/bin/python"; do
+        if [ -x "$venv" ] && python_env_ok "$venv" && python_has_gpu_ep "$venv"; then
+            CTRL_PYTHON="$venv"
+            return 0
+        fi
+    done
+
+    echo -e "${YELLOW}[i] 未检测到 CUDA/TensorRT 执行器，尝试安装 onnxruntime-gpu ...${NC}"
+    python3 -m pip uninstall -y onnxruntime onnxruntime-gpu >"$_setup_log" 2>&1 || true
+    # shellcheck disable=SC2046
+    if python3 -m pip install --user onnxruntime-gpu $(_onnx_index_args) >>"$_setup_log" 2>&1 \
+        && python_env_ok python3 && python_has_gpu_ep python3; then
+        CTRL_PYTHON="python3"
+        echo -e "${GREEN}[✓] onnxruntime-gpu 已安装到 ~/.local，系统 python3 可用。${NC}"
+        return 0
+    fi
+
+    local venv_dir="${SCRIPT_DIR}/onnx_venv"
+    # shellcheck disable=SC2046
+    if python3 -m venv --system-site-packages "$venv_dir" >>"$_setup_log" 2>&1 \
+        && "$venv_dir/bin/pip" install --upgrade pip setuptools wheel >>"$_setup_log" 2>&1 \
+        && "$venv_dir/bin/pip" install onnxruntime-gpu $(_onnx_index_args) >>"$_setup_log" 2>&1 \
+        && python_env_ok "$venv_dir/bin/python" && python_has_gpu_ep "$venv_dir/bin/python"; then
+        CTRL_PYTHON="${venv_dir/bin/python}"
+        echo -e "${GREEN}[✓] 专用 venv 创建完成: ${venv_dir}${NC}"
+        return 0
+    fi
+
+    if python_env_ok python3; then
+        CTRL_PYTHON="python3"
+        echo -e "${YELLOW}[!] 只能使用 CPU 版 onnxruntime；GPU/TensorRT 未启用，控制回路 CPU 占用会更高。${NC}"
+        return 0
+    fi
+    if python3 -m pip install --user onnxruntime >>"$_setup_log" 2>&1 && python_env_ok python3; then
+        CTRL_PYTHON="python3"
+        echo -e "${YELLOW}[!] 已安装 CPU 版 onnxruntime；GPU/TensorRT 未启用。${NC}"
+        return 0
+    fi
+
+    echo -e "${RED}[✗] onnxruntime 自动安装失败，详见日志: ${_setup_log}${NC}"
+    echo -e "${RED}    请手动安装 Jetson 对应的 onnxruntime-gpu:${NC}"
+    echo -e "${RED}    python3 -m pip install --user onnxruntime-gpu --extra-index-url ${ONNX_PIP_INDEX_URL:-<索引地址>}${NC}"
+    return 1
+}
+
+if ! find_controller_python; then
+    exit 1
+fi
+echo -e "${GREEN}[✓] 策略推理 Python: ${CTRL_PYTHON} (onnxruntime $(${CTRL_PYTHON} -c 'import onnxruntime;print(onnxruntime.__version__)' 2>/dev/null || echo '?'), device: $(onnx_device "${CTRL_PYTHON}"))${NC}"
+
 # 前台运行 rl_nav_controller，保持用户能够实时观察策略推理输出
 POLICY_MODEL_ARG=()
 HAS_CUSTOM_POLICY=false
@@ -507,7 +588,7 @@ if [ -n "$SRC_SCRIPT" ]; then
     SRC_PKG_DIR="$(dirname "$(dirname "$SRC_SCRIPT")")"
     echo -e "${GREEN}[✓] 直接加载最新策略源码: ${SRC_SCRIPT}${NC}"
     export PYTHONPATH="${SRC_PKG_DIR}:${PYTHONPATH:-}"
-    python3 -u "$SRC_SCRIPT" "${POLICY_MODEL_ARG[@]}" "${FORWARD_ARGS[@]}" \
+    "$CTRL_PYTHON" -u "$SRC_SCRIPT" "${POLICY_MODEL_ARG[@]}" "${FORWARD_ARGS[@]}" \
       --ros-args \
       -p depth_topic:=${DEPTH_TOPIC} \
       -p min_depth:=${CAMERA_MIN_DEPTH} \
