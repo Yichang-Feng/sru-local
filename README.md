@@ -1,421 +1,391 @@
-# SRU 局部导航：单点跟随 / 全局路径结合
+# 局部规划模块及全局导航系统集成说明
 
-> 适用对象：需要在 Go2W 上部署 SRU 局部导航的开发者，以及上层 VLN / 全局规划模块开发者。
-> 仓库范围：`go2w_nav_ros2_ws/src/rl_nav_controller` 完整控制器 + `sru_ws/` 启动脚本 + 默认 ONNX 模型。**全局规划器本体不在本仓库**，由团队元仓库的其他模块提供；本仓库只通过标准 topic 与它协作。
-> 平台：Unitree Go2W（Jetson Orin / Ubuntu 22.04 / ROS 2 Humble）；深度相机默认 RealSense D435i，可用 `depth_topic` 切到 ZED。
-> 推送地址：`git@github.com:Yichang-Feng/sru-local.git`（个人）、`git@github.com:agile-nav/sru-local.git`（团队）。
+> 适用对象：导航系统集成、局部规划器联调、任务调度接入和现场部署人员。
+>
+> 文档范围：Go2W 全栈导航系统。当前仓库直接提供 SRU 局部规划器、启动脚本和 ONNX 模型；全局规划器、任务管理、SCAN-Planner、Super-LIO 定位和底盘桥接由团队元仓库 `agile_nav_ws` 中的其他包提供。硬件参数与控制阈值均以仓库配置和启动脚本为依据，未经实机验收的内容明确标为 `[待确认: ...]`。
 
----
+## 1. 系统概述与运行模式
 
-## 0. 两种运行模式（同一个 `main` 分支）
+### 1.1 系统组成与实现边界
 
-| 模式 | launch / 脚本 | 入口 | 目标来源 | 说明 |
-|:---|:---|:---|:---|:---|
-| 单点跟随（VLN） | `sru_local.launch.py` / `start_local_sru.sh` | `rl_nav_controller` | `/goal_pose`，支持 `base_link` 相对点 | 不涉及全局规划；10 cm 到点；本README §1~§4 详述 |
-| 全局路径结合 | `sru_global.launch.py` / `start_global_sru.sh` | `rl_nav_controller_stairs` | `/global_path` + `/mission/control` | 前瞻胡萝卜点、分段到点上报、上下楼梯门控、终点转向对齐 |
+整套导航系统按职责可以划分为：
 
-两种模式共享同一套安全核心：`/motion_enabled` 的 `VOLATILE` 订阅、B 键暂停锁存、`stopped` 只能由 A/`resume` 退出、暂停期间停滞检测冻结。差异只在入口、launch 参数和配置文件，因此**不需要拆成长久分支**；实验性功能用短期 `feature/*` 分支开发后合回 `main`。
+- 定位（Localization）：提供机器人在地图与世界坐标系中的位姿、TF 和定位健康状态。
+- 建图（Mapping）：生成并维护先验点云地图，为定位和全局规划提供环境数据。
+- 全局规划（Global Planner）：基于静态三维地形和任务目标生成全局路径。
+- 局部规划器 A：SRU，基于深度图、里程计和全局路径前瞻点输出速度指令。
+- 局部规划器 B：SCAN-Planner，基于 LiDAR 点云、里程计和全局路径生成并跟踪局部 B 样条轨迹。
+- Task Manager / Bridge：拆分任务、下发目标、处理暂停/恢复/取消，并把 ROS 2 速度指令转发给 Unitree 运动接口。
+- 前端（Frontend）：提交任务、展示当前目标、运行状态、诊断与执行结果。
+- 硬件平台、传感器和计算单元：Go2W 本体、LiDAR-IMU、深度相机、机载计算机及通信/安全外设。
 
-```bash
-# 单点跟随
-./sru_ws/start_local_sru.sh
+当前实现边界如下：
 
-# 全局路径结合（全局规划器/定位/相机/底盘桥由其他模块启动）
-./sru_ws/start_global_sru.sh
+| 能力 | 当前状态 |
+|---|---|
+| SRU 局部规划器 | 已在本仓库实现 |
+| SRU 全局路径结合启动 | 已实现，只启动局部控制器 |
+
+### 1.2 SRU 在全栈中的角色
+
+SRU 是“路径末端执行器”之一，不是全局规划器，也不负责定位、建图、任务排序或底盘电机控制。其主要职责是：
+
+1. 接收全局规划器发布的 `/global_path`。
+2. 将三维路径投影到二维弧长坐标，并按当前进度生成前瞻点（carrot point）。
+3. 将前瞻点转换为机器人 base 坐标系下的目标向量和朝向。
+4. 将深度图、机器人状态、目标向量输入 ONNX 策略。
+5. 以 5 Hz 名义控制频率输出 `/cmd_vel`，并根据状态机、运动使能和传感器健康状态主动刹停。
+6. 通过 `/local_planner/status` 上报 `idle / running / stopped / goal_reached / error / failed`。
+
+SRU 的典型数据链为：
+
+`/global_path` → 路径分段与进度更新 → 自适应前瞻点 → base 系目标 → 深度编码与策略推理 → `/cmd_vel`
+
+### 1.3 当前运行模式：全局路径与前瞻点跟踪
+
+当前全局导航模式采用以下闭环：
+
+1. Task Manager 向 `/goal_3d` 下发当前任务点。
+2. Global Planner 根据起点、目标和静态三维地形生成 `/global_path`。
+3. SRU 用路径累计弧长更新机器人进度，取机器人前方一定距离处的路径点作为局部目标。
+4. 转弯、狭窄通道或楼梯区域缩短前瞻距离，使机器人严格贴近路径。
+5. 平地逐步恢复至最大 2.0 m 前瞻，以提高速度、预留障碍物响应空间并减少路径左右摆动。
+6. SRU 到达该任务点后上报 `/local_planner/status`，Task Manager 完成该点并下发下一点。
+
+当前关键默认值：
+
+| 参数 | 当前值/行为 | 来源 |
+|---|---:|---|
+| 最大前瞻距离 `lookahead_max` | 2.0 m | `rl_nav_controller_adaptive.py`、`config/global.yaml` |
+| 最小前瞻距离 `lookahead_min` | 0.4 m | `rl_nav_controller_adaptive.py` |
+| 自适应输入 | 路径曲率 + 局部通道宽度 | `adaptive_mode: both` |
+| 转弯切换规则 | 到下一弯角的距离 `corner_dist` | `switch_mode: corner_dist` |
+| 弯角判定阈值 | 25°，保留 0.25 m 余量 | `corner_switch_thresh_deg`、`corner_switch_margin` |
+| 下行楼梯前瞻 | 0.40 m | `stair_lookahead_dist` |
+| 上行楼梯前瞻 | 0.45 m | `stair_up_lookahead_dist` |
+| 路径段到达半径 | 0.20 m | `segment_arrive_threshold` |
+| 机器人停滞判定 | 4.0 s 内路径进度增量小于 0.1 m 且速度低于 0.1 m/s | `blocked_timeout` 及 `BlockedDetector` 默认值 |
+
+楼梯模式根据路径的三维坡度开启：下行阈值为 `slope < -0.20` 且高度下降至少 0.15 m；上行阈值为 `slope >= 0.20` 且高度上升至少 0.15 m。退出楼梯门控前需在平地继续保持一定路径距离，以避免在台阶边缘反复切换。
+
+### 1.4 演示视频挂载位
+
+> `[视频占位: 整体系统总览——前端下发任务、全局路径、SRU 局部执行、底盘运动的连续演示]`
+
+> `[视频占位: 全局路径 → 前瞻点序列 → SRU 点跟踪；重点展示平地 2 m 前瞻与转弯前瞻收缩]`
+
+> `[视频占位: 上下楼梯门控、前瞻缩短、到点与终点转向对齐]`
+
+> `[视频占位: SRU 单点启动与全局路径集成启动的操作对比]`
+
+## 2. 硬件与计算平台说明
+
+以下信息优先取自仓库配置、launch 和启动脚本。
+
+### 2.1 硬件清单
+
+| 层级 | 组件 |
+|---|---|
+| 机器人本体 | Unitree Go2W 轮足机器人 |
+| 机载计算单元 | Jetson Orin DevKit |
+| 深度相机 | Intel RealSense D435/D435i |
+| 备用深度相机 | ZED 2i |
+| 主感知传感器 | Livox MID-360 |
+| 定位/里程计 | Super-LIO / MapLoc |
+| 底盘通信 | Unitree DDS / sport API |
+| 计算网络 | 机载以太网 |
+| 电源 | Go2W 整机电池及传感器供电 |
+| 安全急停 | 软件运动门与独立急停 |
+
+### 2.2 深度感知配置
+
+SRU 默认使用 RealSense D435i：
+
+| 项目 | 配置 |
+|---|---|
+| 深度话题 | `/camera/camera/depth/image_rect_raw` |
+| 分辨率与帧率 | 640×480 @ 15 Hz |
+| 有效深度 | 0.25～10.0 m |
+| 相机外参 | `base_link -> camera_link`: 向下俯视约 20° |
+| 当前预处理 | 启用空间、时间、空洞填充滤波；关闭深度对齐与点云发布 |
+
+### 2.3 LiDAR、定位与坐标链
+
+主链路使用 Livox MID-360 与内置 IMU：
+
+- Livox 驱动输入：`/livox/lidar`、`/livox/imu`。
+- Super-LIO 前端里程计：`/lio/robo/odom`，`frame_id` 为 `world`，child frame 为 `base`。
+- MapLoc 地图定位里程计：`/loc/robo/odom`，`frame_id` 为 `map`，child frame 为 `base`。
+- MapLoc 动态发布 `map -> world` TF，将前端连续里程计与先验地图定位结果组合起来。
+- 先验地图：`/loc/map`；实时世界系点云：`/lio/cloud_world`。
+- 定位健康状态：`/localization/status`；结构化定位状态：`/loc/status`。
+
+Super-LIO 配置中的 LiDAR-IMU 外参为：
+
+```text
+translation = [-0.011, -0.02329, 0.04412] m
+rotation    = identity
 ```
 
----
+`base_lidar` 当前配置为 `[0, 0, 0, 0, 20.89, 0]`，其中 roll/pitch 会在开机静止时根据重力自动校正，yaw 使用配置值。
 
-## 1. 一句话接口
+### 2.4 通信、供电与安全边界
 
-| 项目 | 内容 |
-|:---|:---|
-| 话题 | `/goal_pose`（`geometry_msgs/msg/PoseStamped`，与 RViz 2D Goal Pose 相同） |
-| 坐标系 | `header.frame_id: "base_link"`（或 `base` / `base_footprint` / `body` / `imu`） |
-| 位置语义 | `pose.position` 为**相对当前机器人 base 的位移**，单位 m |
-| 朝向语义 | `pose.orientation` 可选：相对当前车头朝向的偏航增量；全零/norm≈0 表示不约束朝向 |
-| 发点节奏 | VLN 在未到点前持续周期发布（建议 2~5 Hz） |
-| 到点/停止 | 机器人进入目标 **0.10 m** 半径内即刹停并进入 `IDLE` |
-| 恢复 | VLN 再发布任意新点，SRU 自动回到 `RUNNING` 继续跟随 |
-| 重复发点 | 不做去重；每条消息都按收到时的机器人位姿重新锁定世界目标，允许 VLN 在同一点附近微调 |
+- ROS 2 节点间通过 DDS 通信；Unitree 底层使用其 sport API/DDS 接口。
+- `/cmd_vel` 是局部规划器与底盘桥之间唯一应被关注的速度接口。
+- `unitree_bridge.cmd_vel_bridge` 的 `/cmd_vel` 看门狗默认 0.5 s：运动过程中超过该时间没有新指令即发送 StopMove。
+- 软件运动门 `/motion_enabled=false` 会阻止速度转发；`/startNavi` 被 SRU 和部分旧桥接实现用作底盘导航门。
+- 上述软件门不能替代独立硬件急停。硬件急停、断电制动、急停后的恢复步骤必须按实车安全规范执行。
+- 强电与弱电分路、LiDAR/相机供电纹波、掉电顺序及 USB/Ethernet 抗振固定均需现场验证。
 
-示例：
+## 3. SRU 单点启动与全局路径启动
+
+### 3.1 两种启动方式对比
+
+| 项目 | 单点启动 | 全局路径启动 |
+|---|---|---|
+| launch 文件 | `sru_local.launch.py` | `sru_global.launch.py` |
+| 启动脚本 | `start_local_sru.sh` | `start_global_sru.sh` |
+| 节点入口 | `rl_nav_controller` | `rl_nav_controller_stairs` |
+| 主要目标输入 | `/goal_pose` | `/global_path` |
+| 目标坐标系 | 默认按 base 相对坐标处理 | 路径所在的世界或地图坐标 |
+| 任务控制 | 可通过 `/mission/control` 暂停、恢复 | `/global_path` 与 `/mission/control` 联合使用 |
+| 到点判定 | 相对点默认 0.10 m | 路径段默认 0.20 m |
+| 全局规划依赖 | 不依赖全局规划器 | 依赖全局规划器持续提供路径 |
+| 楼梯门控 | 不启用全局路径分段模式 | 默认启用上下楼梯门控 |
+| 主要用途 | VLN 单点跟随、局部功能测试 | 全栈任务中的长距离路径跟踪 |
+
+### 3.2 SRU 单点启动
+
+`sru_local.launch.py` 只启动 `rl_nav_controller`，不启动底盘桥、定位、相机、静态 TF 或 RViz。定位、深度和底盘桥已在运行时，可直接使用该 launch：
+
+```bash
+source sru_ws/setup_sru.bash
+ros2 launch rl_nav_controller sru_local.launch.py
+```
+
+若需要脚本同时拉起底盘桥、Livox/Super-LIO、深度相机、静态 TF 和 SRU，则使用：
+
+```bash
+./sru_ws/start_local_sru.sh
+```
+
+默认行为：
+
+- `goal_frame_mode=base`，所有 `/goal_pose` 均按当前机器人 base 系下的相对点处理。
+- 相对目标进入 0.10 m 半径后刹停并上报到达。
+- RealSense D435i 为默认相机，默认不启动 RViz。
+- 新的相对目标会覆盖上一目标，并按收到该消息时的机器人位姿重新锁定世界目标。
+- 手柄 B、`/motion_enabled=false` 或 `/mission/control=pause` 会锁存暂停并主动刹停；手柄 A 或 `/mission/control=resume` 恢复。
+
+单点目标示例：
 
 ```bash
 ros2 topic pub /goal_pose geometry_msgs/msg/PoseStamped \
-"{header: {frame_id: 'base_link'}, pose: {position: {x: 1.2, y: 0.0, z: 0.0}, orientation: {w: 0.0}}}" --rate 5
+  "{header: {frame_id: 'base_link'}, \
+    pose: {position: {x: 1.2, y: 0.0, z: 0.0}, orientation: {w: 0.0}}}" \
+  --rate 5
 ```
 
-> 上例每次消息都表示“收到消息这一刻，车头正前方 1.2 m”。每条点都会按当时位姿重新锁定世界目标；机器人进入目标 0.10 m 内即停。持续重复同一相对点会持续把目标保持在车前 1.2 m（相对语义）。
+该命令表示从收到消息时的机器人位置出发，向前 1.2 m 生成目标。若持续发布同一相对点，目标会随机器人运动不断向前重新锁定。
 
-### 1.1 坐标系与话题速查
+### 3.3 全局路径启动
 
-| 来源 | 话题 | `frame_id` | 说明 |
-|:---|:---|:---|:---|
-| RViz 2D Goal Pose | `/goal_pose` | `map` | `local_sru.rviz` / `rviz.rviz` 的 Fixed Frame 为 `map` |
-| VLN（本功能） | `/goal_pose` | `base_link` 等 base 帧 | 位置相对当前机器人 base |
-| Super-LIO 里程计 | `/lio/robo/odom` | `world`（child `base`） | `map -> world` 静态 TF 由定位/外部模块广播；SRU 的 launch 不负责（旧版一键脚本曾广播） |
+`sru_global.launch.py` 只启动 `rl_nav_controller_stairs`，不启动全局规划器、任务管理器、底盘桥、定位或相机：
 
-因此 RViz 下点（`map`）与 SRU 的 `world` 里程计是一致的；VLN 下点则必须先经 base→world 变换（节点内部完成）。
+```bash
+source sru_ws/setup_sru.bash
+ros2 launch rl_nav_controller sru_global.launch.py
+```
 
----
+对应包装脚本为：
 
-## 2. 实现位置
+```bash
+./sru_ws/start_global_sru.sh
+```
 
-改动直接集成在 SRU 控制器内部（未新增节点/话题）：
+该模式接收：
 
-- `go2w_nav_ros2_ws/src/rl_nav_controller/rl_nav_controller/rl_nav_controller.py`
+- `/global_path`：`nav_msgs/msg/Path`，全局路径。
+- `/mission/control`：`std_msgs/msg/String`，`pause` 或 `resume`。
+- `/lio/robo/odom`：世界系机器人里程计。
+- `/camera/camera/depth/image_rect_raw`：深度图。
+
+该模式输出：
+
+- `/cmd_vel`：速度指令。
+- `/local_planner/status`：局部规划状态。
+
+全局模式下，路径进度按累计弧长更新，前瞻点沿路径生成：
+
+- 平地逐渐增大至 2.0 m。
+- 接近弯道或进入狭窄通道时缩短至最小 0.4 m。
+- 下楼梯时前瞻为 0.40 m，上楼梯时为 0.45 m。
+- 机器人到达当前路径终点后刹停并上报 `goal_reached`。
+- 暂停时保留当前路径；恢复时按当前位置重新投影路径进度。
+
+### 3.4 两种模式的共同行为
+
+- 两种模式均使用同一套 ONNX 深度策略和 5 Hz 名义控制频率。
+- 两种模式均通过 `/local_planner/status` 发布 `idle/running/stopped/goal_reached/error/failed`。
+- 两种模式均支持 `/motion_enabled`、手柄 A/B 和 `/mission/control` 控制。
+- 相机断流超过 2.0 s 时主动刹停并进入 `error`。
+- 收到新路径或新单点目标都会清空旧的路径跟踪状态，并重新初始化目标。
+- 自动解锁底盘门由 `auto_unlock_bridge=true` 控制；退出时恢复为 `false`。
+
+## 4. 接口协议与联调规范
+
+### 4.1 关键话题
+
+#### 4.1.1 任务与全局规划
+
+| 话题 | 类型 | 发布者 → 订阅者 | 默认 QoS/节奏 | 说明 |
+|---|---|---|---|---|
+| `/mission/command` | `std_msgs/msg/String` | Frontend → Task Manager | reliable, volatile, depth 10；事件驱动 | JSON 命令，`command` 只接受 `start/pause/resume/stop` |
+| `/mission/status` | `std_msgs/msg/String` | Task Manager → Frontend | reliable, volatile, depth 10；状态变化即发，普通状态 2 Hz，idle 1 Hz | 完整 JSON 快照 |
+| `/mission/control` | `std_msgs/msg/String` | Task Manager → Local Planner | reliable, volatile, depth 10；事件驱动 | 统一使用纯字符串 `pause` 或 `resume` |
+| `/goal_3d` | `geometry_msgs/msg/PoseStamped` | Task Manager → Global Planner、SRU 也兼容订阅 | reliable, volatile, depth 10 | 当前 step 的地图系目标；朝向写入四元数 |
+| `/global_path` | `nav_msgs/msg/Path` | Global Planner → Task Manager、Local Planner | reliable, transient-local, KeepLast(1)；事件驱动 | 路径坐标系由 `header.frame_id` 给出，当前默认 `map` |
+| `/global_planner/status` | `std_msgs/msg/String` | Global Planner → Task Manager | reliable, transient-local, KeepLast(1)；仅事件，无心跳 | JSON：`ready/planning/path_found/goal_reached/failed/error` |
+| `/initialpose` | `geometry_msgs/msg/PoseWithCovarianceStamped` | RViz/Frontend → Localization、Global Planner | 测试或重定位事件 | 初始位姿必须与当前地图版本一致 |
+
+Task Manager 必须等待至少两条连续的定位 `succeed`，并在任务执行中持续收到定位成功心跳；缺定位、`/estop=true`、`map -> base` TF 超时或地图加载硬错误均会中止任务。
+
+#### 4.1.2 定位、感知与局部规划
+
+| 话题 | 类型 | 发布者 → 订阅者 | 默认 QoS/节奏 | 说明 |
+|---|---|---|---|---|
+| `/livox/lidar` | Livox 点云消息 | Livox 驱动 → Super-LIO | 配置 10 Hz | MID-360 原始点云 |
+| `/livox/imu` | `sensor_msgs/msg/Imu` | Livox 驱动 → Super-LIO | 以驱动实际配置为准，`[待确认: 实机频率]` | IMU 输入 |
+| `/lio/robo/odom` | `nav_msgs/msg/Odometry` | Super-LIO → SRU、Task Manager 路径距离链路 | 以扫描/前端输出为准，`[待确认: ros2 topic hz]` | `world` 系 base 里程计 |
+| `/loc/robo/odom` | `nav_msgs/msg/Odometry` | MapLoc → Task Manager、Global Planner、SRU 地图系查询 | 前端扫描/IMU 频率；`[待确认: 实机频率]` | `map` 系 base 位姿 |
+| `/localization/status` | `std_msgs/msg/String` | MapLoc → Task Manager | reliable, transient-local, KeepLast(1)；变化即发，成功约 1 Hz | JSON：`ready/succeed/error/initialized_failed/failed` |
+| `/loc/status` | `super_lio/msg/LocStatus` | MapLoc → 调试/诊断 | 结构化状态 | 包含有效位、匹配质量、修正量等 |
+| `/loc/map` | `sensor_msgs/msg/PointCloud2` | MapLoc → RViz/诊断 | transient-local | 先验地图 |
+| `/camera/camera/depth/image_rect_raw` | `sensor_msgs/msg/Image` | RealSense → SRU | 640×480 @ 15 Hz；默认可靠订阅 depth 10 | SRU 主感知输入 |
+| `/zed/zed_node/depth/depth_registered` | `sensor_msgs/msg/Image` | ZED → SRU | 15 Hz | 备用深度输入 |
+
+#### 4.1.3 局部执行与底盘
+
+| 话题 | 类型 | 发布者 → 订阅者 | 默认 QoS/节奏 | 说明 |
+|---|---|---|---|---|
+| `/local_planner/status` | `std_msgs/msg/String` | Local Planner → Task Manager | reliable, transient-local, KeepLast(1)；状态变化即发，1 Hz 心跳 | `msgs` 必须是字符串数组 |
+| `/cmd_vel` | `geometry_msgs/msg/Twist` | SRU → Bridge | 5 Hz | 同时只允许一个局部规划器发布 |
+| `/motion_enabled` | `std_msgs/msg/Bool` | Bridge/遥控器/控制器 → SRU、Bridge | reliable, volatile, depth 1/10 | `false` 立即停车；`true` 为恢复/使能边沿 |
+| `/startNavi` | `std_msgs/msg/Bool` | SRU → 底盘门控桥 | SRU 启动/退出时发布 | 正式消费者与互锁逻辑 `[待确认]` |
+| `/rsl_joy` | `sensor_msgs/msg/Joy` | 手柄桥 → SRU | 事件流 | SRU 使用 A 恢复、B 暂停 |
+| `/wirelesscontroller` | `unitree_go/msg/WirelessController` | Unitree DDS → Bridge | Unitree 实际频率 | START 使能、B 停车 |
+| `/api/sport/request` | `unitree_api/msg/Request` | Bridge → Unitree | 由 `/cmd_vel` 驱动 | Move API `1008`；StopMove API `1003` |
+| `/estop` | `std_msgs/msg/Bool` | 安全监控/Frontend → Task Manager | reliable, volatile, depth 10 | `true` 时拒绝新任务；不直接等价于物理急停 |
+
+SRU 还会发布 `/walle_nav/robot_base_vel` 和 `/goal_pose` 回显；这些是调试/兼容接口，不能作为任务终止或实际底盘速度的唯一依据。
+
+### 4.2 局部规划器状态协议
+
+Task Manager 当前接受以下最小 JSON schema：
+
+```json
+{"state": "running", "msgs": []}
+```
+
+允许的局部状态：
+
+- `idle`
+- `running`
+- `stopped`
+- `goal_reached`
+- `error`
+- `failed`
+
+状态语义：
+
+| 状态 | Task Manager 行为 |
+|---|---|
+| `idle` | 更新诊断，不判定到达 |
+| `running` | 确认局部执行开始；不解除人工暂停或待确认取消 |
+| `goal_reached` | 完成当前目标，进入 dwell 或任务完成流程 |
+| `stopped` | 确认 pause/stop；或作为外部暂停 |
+| `failed` | 可恢复软故障：请求 `pause`，保留当前目标直到收到 `stopped` |
+| `error` | 硬故障：锁存 Task Manager 错误，需要修复后重启 |
+
+### 4.3 坐标系与路径约定
+
+| 坐标系 | 含义 | 当前约定 |
+|---|---|---|
+| `map` | 先验点云地图和全局任务坐标 | Global Planner、Task Manager、`/loc/robo/odom` 默认使用 |
+| `world` | Super-LIO 前端连续里程计 | `/lio/robo/odom`、`/lio/cloud_world` 使用 |
+| `base` | 机器人本体坐标系 | x 向前、y 向左、z 向上；Task Manager 默认 `robot_frame` |
+| `base_link` | ROS 常用机器人本体帧 | SRU 单点模式可识别并作为相对目标坐标系 |
+
+集成要求：
+
+1. 必须存在连续的 `map -> world -> base` TF 链；MapLoc 动态发布 `map -> world`，其 timestamp 和定位健康状态必须参与安全判断。
+2. `/global_path` 内各 pose 的 `frame_id` 需一致；Task Manager 会在目标 frame 与路径 frame 不同时通过 TF 转换后校验终点。
+3. Global Planner 默认给路径所有点加 `path_z_offset=0.5 m`。Task Manager 使用相同的 `global_path_z_offset=0.5` 校验终点；两处必须同步修改。
+4. SRU 相对目标使用 `base_link/base_footprint/base/body/imu` 等 base 帧；全局路径模式使用世界或地图绝对坐标。
+5. 不得让多个驱动同时发布相同的 `world -> base` 或 `map -> world` TF。
+
+### 4.4 频率、超时与安全保护
+
+| 项目 | 当前值 | 行为 |
+|---|---:|---|
+| SRU 策略名义频率 | 5 Hz | 输出 `/cmd_vel` 并更新路径目标 |
+| SRU 状态心跳 | 1 Hz | 状态变化即时发布 |
+| SRU 相机超时 | 2.0 s | `running` 时断流则刹停并上报 `camera_lost` |
+| SRU 停滞判定 | 4.0 s | 路径进度和底盘速度均无有效变化时视为停滞 |
+| SRU 全局路径段到达 | 0.20 m | 到达后进入终点朝向对齐，再上报到达 |
+| SRU 终止朝向容差 | 0.26 rad（约 15°） | 连续两帧稳定后完成 |
+| SRU 终止朝向超时 | 5.0 s | 超时后结束朝向对齐流程 |
+| SRU VLN 目标流看门狗 | 默认关闭 | 设为正值后，无新 base 目标超过该时间即刹停 |
+| Global Planner 搜索超时 | 3.0 s | 单请求超时；不是严格端到端硬实时上限 |
+| Global Planner 状态 | 事件式 | 无心跳；订阅端不得依靠固定周期判断在线 |
+| MapLoc 输入断流门槛 | 2.0 s | 停止发布 `succeed`，监控转为错误，禁止继续运动 |
+| Task Manager 定位心跳有效期 | 3.0 s | 连续两条 `succeed` 才就绪；心跳超时立即安全中止活动任务 |
+| Task Manager 任务状态频率 | 2 Hz；idle 1 Hz | 状态变化即时发布 |
+| Unitree Bridge `/cmd_vel` 超时 | 0.5 s | 运动中的速度指令断流后发送 StopMove |
+
+安全优先级从高到低建议保持为：
+
+1. 物理急停与底盘失能。
+2. `/motion_enabled=false` 或遥控器 B。
+3. Task Manager `/estop=true`、定位失效、TF 失效。
+4. 局部规划硬错误、感知断流、路径不可用。
+5. 任务暂停、取消和正常到点。
+
+任何低优先级事件都不得覆盖高优先级停车或人工暂停锁存。SRU 已实现 B/`/motion_enabled=false`/`/mission/control=pause` 的暂停锁存，持续发布目标点不会把人工暂停顶掉。
+
+### 4.5 联调启动顺序
+
+推荐的启动顺序：
+
+1. 启动 Unitree 底层服务、DDS 环境和底盘桥。
+2. 启动 Livox 驱动与 Super-LIO MapLoc。
+3. 确认 `/livox/lidar`、`/livox/imu`、`/lio/robo/odom`、`/loc/robo/odom` 和 `map -> world -> base` TF。
+4. 启动全局规划器，确认 `/global_planner/status` 至少到达 `ready`。
+5. 启动深度相机并确认 15 Hz 深度流。
+6. 启动 SRU。
+7. 启动 Task Manager；设置 `robot_id` 与前端任务一致。当前默认值为 `a2`，Go2W 部署应显式覆盖并核对前端字段。
+8. 等待 `/localization/status` 连续两条 `succeed` 后，由 Frontend 发送 `start`。
+
+## 源码索引
+
+当前仓库：
+
+- `go2w_nav_ros2_ws/src/rl_nav_controller/launch/sru_local.launch.py`
+- `go2w_nav_ros2_ws/src/rl_nav_controller/launch/sru_global.launch.py`
+- `go2w_nav_ros2_ws/src/rl_nav_controller/config/local.yaml`
+- `go2w_nav_ros2_ws/src/rl_nav_controller/config/global.yaml`
 - `go2w_nav_ros2_ws/src/rl_nav_controller/rl_nav_controller/rl_nav_controller_adaptive.py`
-  （`rl_nav_controller_stairs.py` 继承自 adaptive，自动生效）
-
-关键函数：
-
-| 函数 | 作用 |
-|:---|:---|
-| `target_position_callback()` | 按 `goal_frame_mode` 区分 base 相对点 / 世界绝对点 |
-| `_is_base_frame_goal()` | 判断 `frame_id` 是否属于 base 帧 |
-| `_handle_base_frame_goal()` | 用当前 odom 位姿把相对点转换到 world，设置目标与朝向 |
-| `check_goal_stream_timeout()` | 可选的 10 Hz 看门狗（默认关闭）：无新点超时 → 刹停 → `STOPPED` |
-
----
-
-## 3. 行为细节
-
-### 3.1 相对点 → 世界点
-
-每次收到 base 相对点时，用当前里程计位姿做一次刚体变换：
-
-```
-p_world = R(robot_yaw/pitch/roll) * p_base + p_robot
-```
-
-- 位姿来源：`/lio/robo/odom`（参数 `odom_topic`），与 SRU 策略输入使用同一份里程计。
-- **一次性变换**：点收到后固定在世界系；VLN 下一次发点会覆盖为上一点的新世界位置。
-- z 分量：`p_base.z = 0` 时结果约为机器人当前高度；需要抬升/俯仰目标时可给非零 z。
-- 距离钳位：`base_goal_max_distance`（默认 5 m）防止异常大点把机器人带飞。
-
-### 3.2 朝向
-
-- `orientation` 有效（四元数范数 > 0.5）：解析为**相对车头的偏航增量**，
-  `target_yaw_world = robot_yaw + relative_yaw`。
-- `orientation` 全零：继承机器人当前朝向，即“只跟点、不额外转向”。
-
-### 3.3 到点与停止（位置判定，10 cm）
-
-对 base 相对点使用**位置到点判定**：
-
-1. 收到点后立即按当前位姿转换到世界系并进入 `RUNNING`；
-2. 机器人进入目标 **`base_goal_arrive_threshold`（默认 0.10 m）** 内：
-   - 主动发布零速刹停；
-   - 清空当前目标，状态 `GOAL_REACHED` → `IDLE`；
-3. VLN 再发布新点（包括在同一点附近的微调）→ 自动回到 `RUNNING`，继续跟随。
-
-**不做同点去重**：每一条 base 点都会按收到时的机器人位姿重新锁定世界目标。
-因此如果持续发布**同一个相对点**（如恒定的“车头前方 1.2 m”），目标会随车前进，机器人会持续行走——这是相对坐标的语义决定的。需要到点停止时，VLN 应在到达后发布接近当前机器人位置的点或停止发布。
-
-**可选的“无新点”看门狗**：`goal_stream_timeout` 默认 **0（关闭）**。如需上游长时间断流时兜底刹停，可设为 2~3 倍发点周期；超时后进入 `STOPPED`，新点到达自动恢复 `RUNNING`。
-
-### 3.6 到点后原地朝向对齐（VLN 目标点）
-
-当 `/goal_pose`（含 base 相对点）携带有效 orientation（四元数范数 > 0.5）时，SRU 在进入 10 cm 位置到点半径后**不再立即上报 `goal_reached`**，而是原地旋转，使机身朝向与 `target_yaw` 对齐（默认容差 15°，连续 2 帧稳定后上报）。orientation 全零/范数≈0 的点保持原有“只跟点”行为，到达后立即刹停上报。
-
-相关 ROS 2 参数（`rl_nav_controller` 节点）：
-- `enable_terminal_heading_align`（默认 true）
-- `terminal_heading_tol`（默认 0.26 rad ≈ 15°）
-- `terminal_heading_kp` / `terminal_heading_deadband` / `terminal_heading_min_vel` / `terminal_heading_max_vel`
-
-### 3.4 手动暂停优先
-
-为避免持续以 5 Hz 发点的 VLN 把人工急停“顶回去”，以下操作会锁存暂停状态：
-
-- 遥控器 B 键（`/rsl_joy`）；
-- `/motion_enabled = false`（宇树遥控 B / 桥接急停）；
-- `/mission/control: "pause"`。
-
-暂停期间 VLN 继续发点只会更新目标，机器人保持 `STOPPED` 不动；按遥控器 A、发布 `/motion_enabled = true` 或 `/mission/control: "resume"` 解除锁存，下一帧 VLN 点即恢复 `RUNNING`。
-
-### 3.5 与全局路径 / RViz 共存
-
-- 收到 `frame_id` 为 `world` / `map` / `odom`（或与 odom 帧一致）的点：按世界绝对点处理，退出 VLN 流模式；
-- 收到 `/global_path` 路径：退出 VLN 流模式，走原有分段路径跟踪；
-- 因此同一套 SRU 既可以接 VLN，也可以接 RViz / 全局规划，不需要重启。
-
----
-
-## 4. 参数
-
-| 参数 | 默认 | 说明 |
-|:---|:---:|:---|
-| `goal_frame_mode` | `auto` | `auto`：`frame_id` 属于 base 帧才按相对点处理；`base`：所有 `/goal_pose` 都按相对点；`world`：全部按绝对点（旧行为） |
-| `base_frame_ids` | `base,base_link,base_footprint,body,imu` | `auto` 模式下识别为 base 帧的 ID 列表 |
-| `base_goal_arrive_threshold` | `0.10` | VLN 相对点的位置到点半径（m） |
-| `goal_stream_timeout` | `0.0` | 可选的无新点看门狗（s）；`0` = 关闭（默认，按位置到点） |
-| `base_goal_max_distance` | `5.0` | 相对点最大距离（m），超出按方向等比钳位；`0` 关闭 |
-| `odom_topic` | `/lio/robo/odom` | 相对点转换使用的里程计话题 |
-
-默认 `goal_stream_timeout=0`（关闭），到点完全由 10 cm 位置判定。仅在上游可能异常断流时，才把它设为 VLN 发点周期的 2~3 倍作为兜底。
-
----
-
-## 5. 拉取、编译与部署
-
-### 5.1 仓库结构与文件位置
-
-拉取后（元仓库 `<meta>/src/sru-local` 或独立 clone）所有文件保留在该位置，**无需同步到机载固定目录**（不再要求 `~/sru_ws`、`~/go2w_nav_ros2_ws`）：
-
-| 仓库内路径 | 作用 |
-|:---|:---|
-| `go2w_nav_ros2_ws/src/rl_nav_controller/`（整包） | 控制器源码 + `deployment_policies/` 下随仓库提交的 ONNX 模型（`vae_encoder.onnx`、`nav_policy.onnx`） |
-| `sru_ws/start_local_sru.sh`、`stop_local_sru.sh` | 单点跟随模式启动 / 停止脚本 |
-| `sru_ws/start_global_sru.sh` | 全局路径结合模式启动脚本（只启动 SRU 控制器，其余组件由元仓库提供） |
-| `sru_ws/realsense_nav_override.yaml` | 相机参数覆盖配置（供相机模块使用） |
-| `sru_ws/setup_sru.bash` | 单条 `source` 配置 SRU 环境（自动编译/加载正确工作空间），供两种模式的 launch 使用 |
-
-> 启动脚本会按自身位置推导仓库根目录（`<repo>/sru_ws/ → <repo>/`），自动找到控制器源码与本仓库编译出的 install 工作空间，**无需手动修改路径**。
-
-> 模型说明：默认策略模型为 **`nav_policy.onnx`**（随仓库提交于 `deployment_policies/`），`colcon build` 时由 `setup.py` 拷入 install share，控制器启动时默认加载；`vae_encoder.onnx` 启动时无条件加载，缺失则节点起不来。
-
-### 5.2 拉取代码
-
-> 当前开发先推送到个人仓库 `git@github.com:Yichang-Feng/sru-local.git`；团队仓库 `git@github.com:agile-nav/sru-local.git` 可能滞后。元仓库 manifest 若使用团队地址，需同步后再切换。下文以个人仓库为例。
-
-**方式 A：经团队元仓库（推荐）**。把元仓库目录（含 `agile_nav.repos`，如 `~/agile_nav_ws`）中的 `src/sru-local` 条目写成：
-
-```yaml
-  src/sru-local:
-    type: git
-    url: git@github.com:Yichang-Feng/sru-local.git
-    version: main
-```
-
-然后拉取（首次用 import，之后 pull）：
-
-```bash
-cd ~/agile_nav_ws                # 元仓库目录，路径按实际调整
-vcs import . < agile_nav.repos   # 首次全量拉取（已 import 过则跳过）
-vcs pull src                     # 更新全部子仓库
-```
-
-拉取后本仓库位于 `<meta>/src/sru-local`。
-
-**方式 B：独立 clone**（机载或开发机均可）：
-
-```bash
-git clone git@github.com:Yichang-Feng/sru-local.git
-```
-
-两种方式目录结构一致；`setup_sru.bash` 按脚本位置自动定位，无需手动改路径。
-
-### 5.3 编译（无需同步）
-
-日常启动只 `source sru_ws/setup_sru.bash` 加载环境，**不会检测或编译**；改完代码后显式重编一次：
-
-```bash
-SRU_BUILD=1 source sru_ws/setup_sru.bash   # 等价于在 build_ws 根目录执行下面的 colcon build
-```
-
-（仅在 install 产物完全缺失时，`setup_sru.bash` 会自动补建一次。）
-
-`rl_nav_controller` 在本仓库内嵌套于 `go2w_nav_ros2_ws/src/`；也可手动编译：
-
-```bash
-WS=~/agile_nav_ws                 # 元仓库目录（含 agile_nav.repos；路径按实际调整）
-cd $WS/src/sru-local/go2w_nav_ros2_ws    # 独立 clone 时：<clone 位置>/go2w_nav_ros2_ws
-source /opt/ros/humble/setup.bash
-colcon build --packages-select rl_nav_controller --symlink-install   # 模型随包装入 install share
-
-# 元仓库里已有的其他包（unitree_bridge、Super-LIO-Maploc 等）在元仓库根目录编译，已编译过可跳过：
-cd $WS && colcon build
-```
-
-> 元仓库布局下，`SRU_BUILD=1 source sru_ws/setup_sru.bash` 会在 `<meta>` 根目录执行同样的 `colcon build --packages-select rl_nav_controller --symlink-install`（colcon 能发现嵌套包），无需手动切到子工作空间。随后按“其他工作空间 → SRU 工作空间”的顺序 source，保证 `rl_nav_controller` 不被旧版本覆盖。
-
-> 若车端是全新机器（尚无 `~/go2w_nav_ros2_ws`）：Super-LIO、`go2w_bridge` 与 livox 激光雷达驱动不在本仓库内（属于团队全局导航部署 / `sru-navigation` 仓库），需先在机载获得并编译，再执行上述第 3 步；另外 `realsense2_camera` 也不在本仓库内，需机载预装（`sudo apt install ros-humble-realsense2-camera`）。
-
-## 6. 启动（机载端）
-
-### 6.1 一键启动局部 SRU（默认即 VLN 模式）
-
-```bash
-cd ~/agile_nav_ws/src/sru-local/sru_ws   # 元仓库布局；独立 clone 时：<clone 位置>/sru_ws
-./start_local_sru.sh          # 默认 = --vln：base 相对点 + 关 RViz + 10 cm 到点，RealSense D435i
-```
-
-> 脚本按自身位置推导仓库根目录（`<repo>/sru_ws/ → <repo>/`），自动找到 `<repo>/go2w_nav_ros2_ws/src/rl_nav_controller` 源码（最高优先）、本仓库 install 工作空间，以及元仓库顶层 install（`$WS/install/`，含 unitree_bridge / Super-LIO-Maploc 等），**无需手动改路径**。若把 `sru_ws/` 挪到其他位置，它会继续依次搜索 `$HOME/go2w_nav_ros2_ws/src/rl_nav_controller` 等常见位置；自定义路径时修改脚本内 `CANDIDATE_SCRIPTS`（源码查找）与顶部 source 块（工作空间加载）即可。
-
-停止：启动终端 `Ctrl+C`（自动安全清理全部节点），或另开终端执行 `./stop_local_sru.sh`。
-
-手动发一个测试点（表示“从当前位置向前走 1.5 m，进入 10 cm 内即停”）：
-
-```bash
-ros2 topic pub /goal_pose geometry_msgs/PoseStamped \
-  "{header: {frame_id: 'world'}, pose: {position: {x: 1.5, y: 0.0, z: 0.0}, orientation: {w: 1.0}}}" --once
-```
-
-> VLN（base）模式下 `frame_id` 被忽略，任意值均可；VLN 判定到点后停止发点即可。
-
-### 6.2 只启动 SRU 节点本身（sru_local.launch.py）
-
-若定位 / 相机 / 底盘桥已在运行（例如由 VLN 上层或其他方式拉起），用该 launch 文件**只**启动 `rl_nav_controller` 策略节点。它**不**启动底盘桥（go2w_bridge / unitree_bridge）、Livox + Super-LIO 定位、RealSense 相机、静态 TF 与 RViz：
-
-```bash
-source <仓库>/sru_ws/setup_sru.bash                 # 唯一需要 source 的脚本
-ros2 launch rl_nav_controller sru_local.launch.py  # 默认即 VLN 模式
-ros2 launch rl_nav_controller sru_local.launch.py base_goal_arrive_threshold:=0.15 goal_stream_timeout:=1.5
-```
-
-`setup_sru.bash` 只负责 source ROS 2 与元仓库/依赖工作空间、加载 `rl_nav_controller` 的 install，**每次 source 都不做源码检测、不编译**（仅当 install 产物完全缺失时补建一次）。改完代码后执行 `SRU_BUILD=1 source <仓库>/sru_ws/setup_sru.bash` 重编这一个包，或按 §5.3 手动 `colcon build`；手动 `source <build_ws>/install/setup.bash` 再 launch 也等价。
-
-> 前置条件：系统 Python（默认 `/usr/bin/python3`）需要 `onnxruntime`。若装在其他位置，用 `SRU_PYTHON_DEPS=/path/to/site-packages` 指定；`ROS_SETUP`、`SRU_BUILD_WS`、`SRU_PYTHON` 也可按需覆盖。策略输入（定位/深度/底盘桥）不由此 launch 启动，需另行运行。
-
-> 需要自定义策略模型时，直接用 `ros2 run`（launch 文件不暴露 `--policy-path`）：
-> `ros2 run rl_nav_controller rl_nav_controller --policy-path /path/to/model.onnx --ros-args -p goal_frame_mode:=base`
-
-可调参数（默认即标准 VLN 部署值）：
-
-| 参数 | 默认 | 说明 |
-|:---|:---:|:---|
-| `goal_frame_mode` | `base` | `base`=所有 `/goal_pose` 按相对 base 的点处理（VLN）；`auto`=按 frame_id 判别；`world`=全部按世界绝对点 |
-| `goal_stream_timeout` | `0.0` | “无新点”看门狗（s），`0`=关闭，仅按位置到点 |
-| `base_goal_arrive_threshold` | `0.10` | VLN 相对点的位置到点半径（m） |
-| `depth_topic` | `/camera/camera/depth/image_rect_raw` | 深度图像话题（RealSense D435i） |
-| `min_depth` / `max_depth` | `0.15` / `10.0` | 有效深度范围（m） |
-| `odom_topic` | `/lio/robo/odom` | 里程计话题 |
-| `cmd_vel_topic` | `/cmd_vel` | 速度指令输出话题 |
-| `auto_unlock_bridge` | `true` | 启动时自动发布 `/motion_enabled`、`/startNavi`=True 解锁底盘门；退出时恢复 False |
-| `segment_arrive_threshold` | `0.20` | 全局路径段到点阈值（m），仅使用 `/global_path` 时生效 |
-
-#### SRU 节点话题清单
-
-**SRU 需要的输入话题（订阅）：**
-
-| 话题 | 类型 | 必需 | 说明 |
-|:---|:---|:---:|:---|
-| `/lio/robo/odom` | `nav_msgs/msg/Odometry` | **是** | 里程计（Super-LIO，`frame_id: world`）。相对点→世界点转换与 10 cm 到点判定均依赖它；未就绪时收到的相对点会被忽略（日志提示） |
-| `/camera/camera/depth/image_rect_raw` | `sensor_msgs/msg/Image` | **是** | RealSense D435i rectified 深度图（640×480@15Hz），策略推理输入；深度流丢失 >2 s 会刹停并进入 `error`（msgs=`camera_lost`） |
-| `/goal_pose` | `geometry_msgs/msg/PoseStamped` | **是**（VLN） | VLN 下点话题；`base` 模式下所有点均按相对 base 处理 |
-| `/motion_enabled` | `std_msgs/msg/Bool` | 可选 | 底盘运动门：`False`→立即刹停并保持，`True`→恢复。节点启动时自动发 `True`（`auto_unlock_bridge=true`），该话题双向同语义 |
-| `/rsl_joy` | `sensor_msgs/msg/Joy` | 可选 | 手柄 A/B 键（go2w_bridge 发布）：B=刹停，A=启动/恢复 |
-| `/mission/control` | `std_msgs/msg/String` | 可选 | `"pause"`=刹停保持 / `"resume"`=恢复；可作 VLN 侧急停入口 |
-| `/cur_goal`、`/goal_3d` | `geometry_msgs/msg/PoseStamped` | 可选 | 其他目标输入入口，与 `/goal_pose` 同一处理逻辑 |
-| `/global_path` | `nav_msgs/msg/Path` | 可选 | 全局路径输入；纯 VLN 模式无需发布 |
-| `/loc/robo/odom` | `nav_msgs/msg/Odometry` | 可选 | 地图定位里程计，仅用于 map 帧位姿查询 |
-
-**SRU 发布的话题：**
-
-| 话题 | 类型 | 说明 |
-|:---|:---|:---|
-| `/cmd_vel` | `geometry_msgs/msg/Twist` | 发往底盘的速度指令（由 go2w_bridge / unitree_bridge 消费）；停止/到点时为零速。这是底盘侧唯一需要关注的速度话题 |
-| `/local_planner/status` | `std_msgs/msg/String` | 状态 JSON：`{"state":"...","msgs":[...]}`，1 Hz 心跳 + 状态变化即时发布；QoS reliable+transient_local（后加入的订阅者能收到最近一帧）。`state` ∈ `idle / running / stopped / goal_reached / error / failed`；VLN 到点后短暂经过 `goal_reached` 随即转回 `idle`，同时 `/cmd_vel`=0 |
-| `/startNavi` | `std_msgs/msg/Bool` | 底盘导航门：启动自动 `True`（解锁），退出时 `False`（上锁） |
-| `/motion_enabled` | `std_msgs/msg/Bool` | 底盘运动门，语义同上（与输入同话题名，双向） |
-| `/goal_pose` | `geometry_msgs/msg/PoseStamped` | 当前生效目标的复发布（可视化/调试用；**不要**把它当作“到点”信号，到点请看 status 或零速） |
-| `/walle_nav/robot_base_vel` | `geometry_msgs/msg/Twist` | base 速度备份副本，记录/调试用 |
-| `/vis/lookahead_goal`、`/vis/twist_cmd_marker`、`/vis/goal_vector_marker`、`/vis/moving_goal_marker`、`/vis/recorded_waypoints_marker` | `visualization_msgs/msg/Marker` | RViz 可视化标记，仅开启 RViz 时有意义 |
-
-### 6.3 start_local_sru.sh 命令行可调参数
-
-| 参数 | 说明 | 默认 |
-|:---|:---|:---|
-| `--vln` | VLN 模式：所有 `/goal_pose` 一律按 base 相对点处理，并关闭 RViz。**默认行为已等价于该参数**，保留用于显式声明 | 默认开 |
-| `--realsense` / `--d435` / `--d435i` | 使用 RealSense D435i 深度相机（本项目唯一相机） | 默认 |
-| `--zed` / `--camera <type>` | 切换相机类型（本项目不涉及 ZED，仅兼容保留） | realsense |
-| `--rviz` / `--no-rviz` | 手动打开/关闭 RViz 可视化 | 关 |
-| `--goal-mode <auto\|base\|world>` | 目标帧模式：`auto`=按 frame_id 判别；`base`=全部按相对点（VLN 用法）；`world`=全部按世界绝对点（旧行为） | `base` |
-| `--goal-timeout <秒>` | “无新点”看门狗：RUNNING 下超过该时长未收到新点 → 刹停；**0 = 关闭**（只靠 10 cm 位置到点） | `0.0`（关） |
-| `--goal-arrive <米>` | VLN 相对点的位置到点半径 | `0.10` m |
-| 透传参数 | 其余参数原样透传给 `rl_nav_controller`，如 `--policy-path <路径>`（自定义 ONNX 策略模型；不指定时用仓库自带 `nav_policy.onnx`）、`--odom-topic`、`--blocked-timeout` 等 | — |
-
-常用组合：
-
-```bash
-./start_local_sru.sh                                   # 标准 VLN 部署（默认行为）
-./start_local_sru.sh --goal-mode auto --rviz           # 恢复旧行为：RViz 2D Nav Goal 下点调试
-./start_local_sru.sh --goal-timeout 1.5                 # 额外开启“停发即刹停”看门狗
-./start_local_sru.sh --goal-arrive 0.15                 # 到点半径调为 15 cm
-./start_local_sru.sh --policy-path /path/to/model.onnx  # 指定自定义策略模型
-```
-
-### 6.4 全局导航栈 / 其他启动方式
-
-若使用自适应 launch 或 stairs 版本入口，直接给节点加参数：
-
-```bash
-ros2 run rl_nav_controller rl_nav_controller_adaptive ... \
-  --ros-args -p goal_frame_mode:=base -p base_goal_arrive_threshold:=0.10
-```
-
-或持续向 `/goal_pose` 发布 `frame_id: base_link` 的消息（`auto` 模式会自动识别）。
-
----
-
-## 7. VLN 侧发布示例（Python）
-
-```python
-import rclpy
-from rclpy.node import Node
-from geometry_msgs.msg import PoseStamped
-
-class VlnGoalPublisher(Node):
-    def __init__(self):
-        super().__init__('vln_goal_publisher')
-        self.pub = self.create_publisher(PoseStamped, '/goal_pose', 1)
-        self.timer = self.create_timer(0.2, self.tick)  # 5 Hz
-
-    def tick(self):
-        if self.arrived:          # VLN 判断到点后不再发布
-            return
-        msg = PoseStamped()
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.header.frame_id = 'base_link'
-        msg.pose.position.x = self.next_x   # 相对 base 的前向位移 (m)
-        msg.pose.position.y = self.next_y   # 相对 base 的左向位移 (m)
-        msg.pose.position.z = 0.0
-        msg.pose.orientation.w = 0.0        # 不约束朝向
-        self.pub.publish(msg)
-```
-
-要点：
-
-- 按 VLN 的决策节奏发布即可；每条点都会按收到时位姿重新锁定目标；
-- 到达后停止发布（或不发点），SRU 已在 10 cm 内自行刹停；
-- 每次只发一个点，SRU 收到即覆盖上一目标，无需清空/取消接口；
-- 如需紧急停止，直接向 `/mission/control` 发布 `std_msgs/String: "pause"`。
-
----
-
-## 8. 调试
-
-```bash
-# 观察 SRU 是否收到相对点并转换
-# 日志关键字：[VLN] base goal=... -> world=...
-ros2 topic echo /local_planner/status
-# running / stopped / idle / error
-
-# 确认里程计就绪（未就绪时相对点会被忽略）
-ros2 topic hz /lio/robo/odom
-```
-
-预期日志序列：
-
-```
-Goal input: /goal_pose | frame_mode=base | base_frames=[...] | base_arrive=0.10m | stream_timeout=0.00s | ...
-[VLN] base goal=[1.20, 0.00, 0.00] (1.20m) -> world=[x, y, z], target_yaw: ... Arrival radius: 0.10m.
-...
-Arrived at the goal position and heading. Distance: 0.087m <= 0.100m
-VLN point reached: waiting for the next base-frame goal.
-```
-
-（仅在手动开启 `goal_stream_timeout > 0` 时才会出现 `[VLN Watchdog] ... state -> STOPPED`。）
-
----
-
-## 9. 注意事项
-
-1. **里程计必须先就绪**：收到相对点前若 `/lio/robo/odom` 尚无数据，该点会被忽略（日志会提示）。
-2. **超时参数要匹配 VLN 发点频率**，否则会出现“点间隔过长 → 误刹停”或“到点后停得太晚”。
-3. **相对点不是全局规划**：只适合短时局部目标；长距离导航请使用全局路径模式。
-4. **一次只看一个点**：后到的点覆盖先到的点；VLN 无需撤销旧点。
-5. **到点判定完全交给 VLN**：SRU 不再因距离近而自行结束任务，避免 VLN 与 SRU 两套到点标准互相打架。
-
----
+- `go2w_nav_ros2_ws/src/rl_nav_controller/rl_nav_controller/rl_nav_controller_stairs.py`
+- `go2w_nav_ros2_ws/src/rl_nav_controller/rl_nav_controller/adaptive_path_tracker.py`
+- `go2w_nav_ros2_ws/src/rl_nav_controller/rl_nav_controller/stairs_depth_processor.py`
+- `sru_ws/start_local_sru.sh`
+- `sru_ws/start_global_sru.sh`
+
+元仓库参考：
+
+- `~/agile_nav_ws/src/global_planner/`
+- `~/agile_nav_ws/src/task_manager/`
+- `~/agile_nav_ws/src/SCAN-Planner/`
+- `~/agile_nav_ws/src/Super-LIO-Maploc/`
+- `~/agile_nav_ws/src/unitree_bridge/`
