@@ -79,7 +79,7 @@ def generate_launch_description():
     corner_switch_margin_arg = DeclareLaunchArgument(
         'corner_switch_margin', default_value='0.25', description='弯道前瞻距离余量 (m)')
     segment_arrive_threshold_arg = DeclareLaunchArgument(
-        'segment_arrive_threshold', default_value='0.20', description='路径段终点到点阈值 (m)')
+        'segment_arrive_threshold', default_value='0.45', description='路径段终点到点阈值 (m)')
     blocked_timeout_arg = DeclareLaunchArgument(
         'blocked_timeout', default_value='4.0', description='停滞判定超时 (s)')
     goal_reached_timeout_arg = DeclareLaunchArgument(
