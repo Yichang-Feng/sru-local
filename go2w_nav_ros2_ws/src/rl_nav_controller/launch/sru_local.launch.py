@@ -64,7 +64,7 @@ def generate_launch_description():
         description='启动时自动发布 /motion_enabled 与 /startNavi = True 解锁底盘门；退出时恢复 False')
     segment_arrive_threshold_arg = DeclareLaunchArgument(
         'segment_arrive_threshold',
-        default_value='0.20',
+        default_value='0.45',
         description='全局路径段到点阈值 (m)，仅在使用 /global_path 时生效')
 
     # ------------------------------------------------------------------

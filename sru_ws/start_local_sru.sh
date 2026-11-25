@@ -593,7 +593,7 @@ if [ -n "$SRC_SCRIPT" ]; then
       -p depth_topic:=${DEPTH_TOPIC} \
       -p min_depth:=${CAMERA_MIN_DEPTH} \
       -p max_depth:=${CAMERA_MAX_DEPTH} \
-      -p segment_arrive_threshold:=0.20 \
+      -p segment_arrive_threshold:=0.45 \
       -p arrive_goal_threshold:=0.20 \
       -p goal_frame_mode:=${GOAL_FRAME_MODE} \
       -p goal_stream_timeout:=${GOAL_STREAM_TIMEOUT} \
@@ -607,7 +607,7 @@ else
       -p depth_topic:=${DEPTH_TOPIC} \
       -p min_depth:=${CAMERA_MIN_DEPTH} \
       -p max_depth:=${CAMERA_MAX_DEPTH} \
-      -p segment_arrive_threshold:=0.20 \
+      -p segment_arrive_threshold:=0.45 \
       -p arrive_goal_threshold:=0.20 \
       -p goal_frame_mode:=${GOAL_FRAME_MODE} \
       -p goal_stream_timeout:=${GOAL_STREAM_TIMEOUT} \

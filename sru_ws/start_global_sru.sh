@@ -6,7 +6,7 @@
 #
 # 用法：
 #   ./start_global_sru.sh
-#   ./start_global_sru.sh report_failure:=true segment_arrive_threshold:=0.20
+#   ./start_global_sru.sh report_failure:=true segment_arrive_threshold:=0.45
 #   ./start_global_sru.sh --dry-run      # 只打印将要执行的命令
 
 set -euo pipefail
