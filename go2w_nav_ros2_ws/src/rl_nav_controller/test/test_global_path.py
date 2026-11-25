@@ -18,4 +18,4 @@ def test_global_profile_declares_path_and_status_topics():
     assert 'path_topic: /global_path' in text
     assert 'status_topic: /local_planner/status' in text
     assert 'switch_mode: corner_dist' in text
-    assert 'segment_arrive_threshold: 0.20' in text
+    assert 'segment_arrive_threshold: 0.45' in text

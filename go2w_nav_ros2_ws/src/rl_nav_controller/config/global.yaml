@@ -21,7 +21,7 @@ rl_nav_controller:
     switch_mode: corner_dist
     corner_switch_thresh_deg: 25.0
     corner_switch_margin: 0.25
-    segment_arrive_threshold: 0.20
+    segment_arrive_threshold: 0.45
     blocked_timeout: 4.0
     goal_reached_timeout: 1.0
     enable_stairs_mode: true
