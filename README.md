@@ -176,7 +176,7 @@ ros2 launch rl_nav_controller sru_local.launch.py
 - 相对目标进入 0.10 m 半径后刹停并上报到达。
 - RealSense D435i 为默认相机，默认不启动 RViz。
 - 新的相对目标会覆盖上一目标，并按收到该消息时的机器人位姿重新锁定世界目标。
-- 手柄 B、`/motion_enabled=false` 或 `/mission/control=pause` 会锁存暂停并主动刹停；手柄 A 或 `/mission/control=resume` 恢复。
+- 手柄 B / `/motion_enabled=false` 是**底盘急停**：立即刹停，但导航状态保持 `running`（任务未中止）、路径/目标保留，且急停期间永不判 `failed`；只有 `/mission/control=pause` 才进入 `stopped`。手柄 A 清除急停并重新开始 4.0 s 停滞计时，此后 4.0s 无位移才进入 `failed`；`/mission/control=resume` 恢复 `stopped`。
 
 单点目标示例：
 
@@ -271,9 +271,9 @@ Task Manager 必须等待至少两条连续的定位 `succeed`，并在任务执
 |---|---|---|---|---|
 | `/local_planner/status` | `std_msgs/msg/String` | Local Planner → Task Manager | reliable, transient-local, KeepLast(1)；状态变化即发，1 Hz 心跳 | `msgs` 必须是字符串数组 |
 | `/cmd_vel` | `geometry_msgs/msg/Twist` | SRU → Bridge | 5 Hz | 同时只允许一个局部规划器发布 |
-| `/motion_enabled` | `std_msgs/msg/Bool` | Bridge/遥控器/控制器 → SRU、Bridge | reliable, volatile, depth 1/10 | `false` 立即停车；`true` 为恢复/使能边沿 |
+| `/motion_enabled` | `std_msgs/msg/Bool` | Bridge/遥控器/控制器 → SRU、Bridge | reliable, volatile, depth 1/10 | `false` 立即停车但状态保持 `running`（底盘急停）；`true` 解除急停并重新开始 4.0s 停滞计时 |
 | `/startNavi` | `std_msgs/msg/Bool` | SRU → 底盘门控桥 | SRU 启动/退出时发布 | 正式消费者与互锁逻辑 `[待确认]` |
-| `/rsl_joy` | `sensor_msgs/msg/Joy` | 手柄桥 → SRU | 事件流 | SRU 使用 A 恢复、B 暂停 |
+| `/rsl_joy` | `sensor_msgs/msg/Joy` | 手柄桥 → SRU | 事件流 | SRU 使用 A 解除急停/恢复、B 底盘急停（状态保持 `running`） |
 | `/wirelesscontroller` | `unitree_go/msg/WirelessController` | Unitree DDS → Bridge | Unitree 实际频率 | START 使能、B 停车 |
 | `/api/sport/request` | `unitree_api/msg/Request` | Bridge → Unitree | 由 `/cmd_vel` 驱动 | Move API `1008`；StopMove API `1003` |
 | `/estop` | `std_msgs/msg/Bool` | 安全监控/Frontend → Task Manager | reliable, volatile, depth 10 | `true` 时拒绝新任务；不直接等价于物理急停 |
@@ -307,6 +307,8 @@ Task Manager 当前接受以下最小 JSON schema：
 | `stopped` | 确认 pause/stop；或作为外部暂停 |
 | `failed` | 可恢复软故障：请求 `pause`，保留当前目标直到收到 `stopped` |
 | `error` | 硬故障：锁存 Task Manager 错误，需要修复后重启 |
+
+> **手柄 B 急停不产生 `stopped`**：B / `/motion_enabled=false` 期间 SRU 持续上报 `running`（任务仍在进行），Task Manager 不会收到暂停确认；停止任务请发送 `/mission/control=pause`。B 期间停滞窗口持续清零且 `failed` 转移被拒绝，按 A 后重新计时，4.0s 无位移才报 `failed`。
 
 ### 4.3 坐标系与路径约定
 
@@ -352,7 +354,7 @@ Task Manager 当前接受以下最小 JSON schema：
 4. 局部规划硬错误、感知断流、路径不可用。
 5. 任务暂停、取消和正常到点。
 
-任何低优先级事件都不得覆盖高优先级停车或人工暂停锁存。SRU 已实现 B/`/motion_enabled=false`/`/mission/control=pause` 的暂停锁存，持续发布目标点不会把人工暂停顶掉。
+任何低优先级事件都不得覆盖高优先级停车或人工暂停锁存。SRU 已实现 B/`/motion_enabled=false` 的**底盘急停**（状态保持 `running`、永不误报 `failed`）与 `/mission/control=pause` 的 `stopped` 暂停锁存，持续发布目标点不会把人工暂停或急停顶掉。
 
 ### 4.5 联调启动顺序
 

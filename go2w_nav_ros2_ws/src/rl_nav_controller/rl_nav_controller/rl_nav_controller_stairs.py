@@ -343,6 +343,16 @@ class StairsNavigationPolicyNode(NavigationPolicyNode):
                 f'{self.smart_joystick_goal[1]:.2f}, {self.smart_joystick_goal[2]:.2f}]'
             )
 
+        # 0) Chassis motion gate closed (B / external motion disable). The task
+        #    stays RUNNING, but the robot must not be driven: brake every cycle
+        #    and keep the stall window fresh so an emergency stop can never be
+        #    reported as FAILED. After A the normal 4.0 s stall rule resumes.
+        if not getattr(self, 'chassis_motion_enabled', True):
+            self._stop_robot()
+            if self.state == NavState.RUNNING and hasattr(self, 'blocked_detector') and hasattr(self, 'path_tracker') and self.path_tracker.has_path():
+                self.blocked_detector.reset(self.robot_odom_time, self.path_tracker.current_progress)
+            return
+
         # 1) Check blocked / stopped / error states
         if self.state in (NavState.ERROR, NavState.FAILED, NavState.STOPPED):
             self._stop_robot()

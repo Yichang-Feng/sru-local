@@ -22,7 +22,6 @@
 常用覆盖：
 
     ros2 launch rl_nav_controller rl_nav_controller_stairs.launch.py \
-        depth_topic:=/camera/camera/depth/image_rect_raw \
         lookahead_max:=1.2 report_failure:=false
 
 注意：
@@ -30,9 +29,6 @@
   `ros2 run realsense2_camera realsense2_camera` 或
   `ros2 launch realsense2_camera rs_launch.py depth_enable:=true`
   起的相机。
-- 如果相机通过 `ros2 launch realsense2_camera rs_launch.py` 并显式设置
-  camera_namespace:=camera camera_name:=camera 启动，话题是
-  /camera/camera/depth/image_rect_raw，需要显式覆盖 depth_topic。
 """
 
 from launch import LaunchDescription
