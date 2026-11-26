@@ -231,7 +231,7 @@ ros2 launch rl_nav_controller sru_global.launch.py
 - 两种模式均支持 `/motion_enabled`、手柄 A/B 和 `/mission/control` 控制。
 - 相机断流超过 2.0 s 时主动刹停并进入 `error`。
 - 收到新路径或新单点目标都会清空旧的路径跟踪状态，并重新初始化目标。
-- 自动解锁底盘门由 `auto_unlock_bridge=true` 控制；退出时恢复为 `false`。
+- `auto_unlock_bridge=true` 时，收到第一条里程计后只置 `/startNavi=true`；`/motion_enabled` 不自动打开，需手柄 START/A 放行。退出时二者恢复 `false`。
 
 ## 4. 接口协议与联调规范
 

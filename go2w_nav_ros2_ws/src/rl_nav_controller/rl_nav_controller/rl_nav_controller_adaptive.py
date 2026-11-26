@@ -702,10 +702,11 @@ class NavigationPolicyNode(Node):
         self.goal_is_relative = False   # True while following base-frame (VLN) goals
         self.last_goal_rx_time = None   # wall-clock time of the latest base-frame goal
         self.user_pause_latched = False  # True after B / motion-disable / mission pause
-        # Last /motion_enabled value (True = chassis gate open). While the gate is
-        # closed the robot physically cannot move, so a "no progress" window is not
-        # a blockage and must never be reported as FAILED.
-        self.chassis_motion_enabled = True
+        # /motion_enabled gate state. The node does not open this gate at
+        # startup, so assume closed until an explicit enable arrives. While the
+        # gate is closed the robot physically cannot move, so a "no progress"
+        # window is not a blockage and must never be reported as FAILED.
+        self.chassis_motion_enabled = False
 
         # Joystick state
         self.joy_linear_x = 0.0
@@ -805,11 +806,14 @@ class NavigationPolicyNode(Node):
         # 7) Compute projected gravity vector in base frame
         self.gravity_vector = self.projected_gravity_vector(self.robot_orientation_w)
 
-        # 8) Mark that odom is now available and auto unlock bridge
+        # 8) Mark that odom is now available and set the navigation gate.
+        #    /motion_enabled is deliberately NOT opened here: the platform may
+        #    not be ready to move at startup. The motion gate opens only on an
+        #    explicit START/A press (or an external /motion_enabled=True).
         if not self.odom_ready:
             self.odom_ready = True
             if self.auto_unlock_bridge and not self.chassis_unlocked:
-                self.unlock_chassis()
+                self.unlock_chassis(open_motion_gate=False)
 
         if odom_msg.header.frame_id == 'map':
             self.robot_pos_map = list(self.robot_pos_w)
@@ -870,8 +874,13 @@ class NavigationPolicyNode(Node):
             self.get_logger().warn(f'adaptive_debug publish failed: {exc}',
                                    throttle_duration_sec=5.0)
 
-    def unlock_chassis(self):
-        """Auto unlock chassis gate by publishing True to /motion_enabled and /startNavi."""
+    def unlock_chassis(self, open_motion_gate=True):
+        """Set the navigation gate; open the motion gate only when asked to.
+
+        Startup calls this with ``open_motion_gate=False`` so only
+        ``/startNavi`` is set: the platform may not be ready to move yet, and
+        ``/motion_enabled`` must come from an explicit START/A press.
+        """
         if getattr(self, 'user_pause_latched', False):
             # Never let the auto-unlock publish undo a manual pause (B): its own
             # /motion_enabled=True would otherwise come back to this node and
@@ -884,9 +893,15 @@ class NavigationPolicyNode(Node):
         msg.data = True
         if hasattr(self, 'start_navi_publisher') and self.start_navi_publisher is not None:
             self.start_navi_publisher.publish(msg)
+        self.chassis_unlocked = True
+        if not open_motion_gate:
+            self.get_logger().info(
+                '\033[92m' + f'[Auto-Unlock] {self.start_navi_topic} set True; '
+                f'{self.motion_enable_topic} left to START/A.\033[0m'
+            )
+            return
         if hasattr(self, 'motion_enable_publisher') and self.motion_enable_publisher is not None:
             self.motion_enable_publisher.publish(msg)
-        self.chassis_unlocked = True
         self.chassis_motion_enabled = True
         self.get_logger().info(
             '\033[92m' + f'[Auto-Unlock] Chassis gate unlocked: published {self.motion_enable_topic} & {self.start_navi_topic} = True' + '\033[0m'

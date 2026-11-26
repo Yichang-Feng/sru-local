@@ -61,7 +61,7 @@ def generate_launch_description():
     max_depth_arg = DeclareLaunchArgument('max_depth', default_value='10.0', description='最大有效深度 (m)')
     auto_unlock_bridge_arg = DeclareLaunchArgument(
         'auto_unlock_bridge', default_value='true',
-        description='首次收到里程计后自动发布底盘门 True；退出时恢复 False')
+        description='首次收到里程计后置 /startNavi=True（不自动打开 /motion_enabled，需 START/A 放行）；退出时恢复 False')
 
     # ------------------------------------------------------------------
     # 前瞻 / 跟踪 / 楼梯

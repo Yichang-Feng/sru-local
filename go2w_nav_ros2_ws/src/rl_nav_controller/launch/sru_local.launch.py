@@ -11,7 +11,7 @@
     ros2 launch rl_nav_controller sru_local.launch.py goal_frame_mode:=base base_goal_arrive_threshold:=0.15
 
 默认参数即标准 VLN 部署值：/goal_pose 一律按相对 base 的点处理、10 cm 位置到点、
-RealSense D435i 深度话题、启动时自动解锁底盘门（/motion_enabled、/startNavi = True）。
+RealSense D435i 深度话题、启动时只置 /startNavi（不自动打开 /motion_enabled）。
 """
 
 from launch import LaunchDescription
@@ -61,7 +61,7 @@ def generate_launch_description():
     auto_unlock_bridge_arg = DeclareLaunchArgument(
         'auto_unlock_bridge',
         default_value='true',
-        description='启动时自动发布 /motion_enabled 与 /startNavi = True 解锁底盘门；退出时恢复 False')
+        description='启动时置 /startNavi=True（不自动打开 /motion_enabled，需 START/A 放行）；退出时恢复 False')
     segment_arrive_threshold_arg = DeclareLaunchArgument(
         'segment_arrive_threshold',
         default_value='0.45',
