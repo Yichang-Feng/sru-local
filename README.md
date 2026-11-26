@@ -103,7 +103,7 @@ SRU 默认使用 RealSense D435i：
 
 | 项目 | 配置 |
 |---|---|
-| 深度话题 | `/camera/camera/depth/image_rect_raw` |
+| 深度话题 | `/camera/depth/image_rect_raw` |
 | 分辨率与帧率 | 640×480 @ 15 Hz |
 | 有效深度 | 0.25～10.0 m |
 | 相机外参 | `base_link -> camera_link`: 向下俯视约 20° |
@@ -209,7 +209,7 @@ ros2 launch rl_nav_controller sru_global.launch.py
 - `/global_path`：`nav_msgs/msg/Path`，全局路径。
 - `/mission/control`：`std_msgs/msg/String`，`pause` 或 `resume`。
 - `/lio/robo/odom`：世界系机器人里程计。
-- `/camera/camera/depth/image_rect_raw`：深度图。
+- `/camera/depth/image_rect_raw`：深度图。
 
 该模式输出：
 
@@ -262,7 +262,7 @@ Task Manager 必须等待至少两条连续的定位 `succeed`，并在任务执
 | `/localization/status` | `std_msgs/msg/String` | MapLoc → Task Manager | reliable, transient-local, KeepLast(1)；变化即发，成功约 1 Hz | JSON：`ready/succeed/error/initialized_failed/failed` |
 | `/loc/status` | `super_lio/msg/LocStatus` | MapLoc → 调试/诊断 | 结构化状态 | 包含有效位、匹配质量、修正量等 |
 | `/loc/map` | `sensor_msgs/msg/PointCloud2` | MapLoc → RViz/诊断 | transient-local | 先验地图 |
-| `/camera/camera/depth/image_rect_raw` | `sensor_msgs/msg/Image` | RealSense → SRU | 640×480 @ 15 Hz；默认可靠订阅 depth 10 | SRU 主感知输入 |
+| `/camera/depth/image_rect_raw` | `sensor_msgs/msg/Image` | RealSense → SRU | 640×480 @ 15 Hz；默认可靠订阅 depth 10 | SRU 主感知输入 |
 | `/zed/zed_node/depth/depth_registered` | `sensor_msgs/msg/Image` | ZED → SRU | 15 Hz | 备用深度输入 |
 
 #### 4.1.3 局部执行与底盘

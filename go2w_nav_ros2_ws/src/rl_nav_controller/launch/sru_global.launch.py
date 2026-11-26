@@ -55,7 +55,7 @@ def generate_launch_description():
         'odom_topic', default_value='/lio/robo/odom',
         description='里程计话题（Super-LIO，frame_id=world）')
     depth_topic_arg = DeclareLaunchArgument(
-        'depth_topic', default_value='/camera/camera/depth/image_rect_raw',
+        'depth_topic', default_value='/camera/depth/image_rect_raw',
         description='深度图话题（RealSense D435i rectified；ZED 可覆盖为 /zed/zed_node/depth/depth_registered）')
     min_depth_arg = DeclareLaunchArgument('min_depth', default_value='0.25', description='最小有效深度 (m)')
     max_depth_arg = DeclareLaunchArgument('max_depth', default_value='10.0', description='最大有效深度 (m)')

@@ -5,7 +5,7 @@ rl_nav_controller:
     goal_frame_mode: base
     base_goal_arrive_threshold: 0.10
     goal_stream_timeout: 0.0
-    depth_topic: /camera/camera/depth/image_rect_raw
+    depth_topic: /camera/depth/image_rect_raw
     min_depth: 0.15
     max_depth: 10.0
     odom_topic: /lio/robo/odom

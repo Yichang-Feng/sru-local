@@ -11,7 +11,7 @@ rl_nav_controller:
     start_navi_topic: /startNavi
     motion_enable_topic: /motion_enabled
     odom_topic: /lio/robo/odom
-    depth_topic: /camera/camera/depth/image_rect_raw
+    depth_topic: /camera/depth/image_rect_raw
     min_depth: 0.25
     max_depth: 10.0
     auto_unlock_bridge: true
