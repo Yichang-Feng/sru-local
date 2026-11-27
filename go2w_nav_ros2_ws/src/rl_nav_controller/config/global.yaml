@@ -15,7 +15,8 @@ rl_nav_controller:
     min_depth: 0.25
     max_depth: 10.0
     auto_unlock_bridge: true
-    lookahead_distance: 1.0
+    lookahead_distance: 2.0
+    lookahead_max: 2.0
     enable_adaptive_lookahead: true
     adaptive_mode: both
     switch_mode: corner_dist
@@ -27,4 +28,5 @@ rl_nav_controller:
     enable_stairs_mode: true
     stair_lookahead_dist: 0.40
     stair_up_lookahead_dist: 0.45
-    terminal_align_enter_dist: 0.20
+    terminal_align_enter_dist: 0.50
+    terminal_align_abort_dist: 0.60

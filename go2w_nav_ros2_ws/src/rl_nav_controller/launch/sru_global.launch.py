@@ -67,7 +67,7 @@ def generate_launch_description():
     # 前瞻 / 跟踪 / 楼梯
     # ------------------------------------------------------------------
     lookahead_distance_arg = DeclareLaunchArgument(
-        'lookahead_distance', default_value='1.0', description='固定前瞻距离 (m)')
+        'lookahead_distance', default_value='2.0', description='固定前瞻距离 (m)')
     enable_adaptive_lookahead_arg = DeclareLaunchArgument(
         'enable_adaptive_lookahead', default_value='true', description='启用动态前瞻')
     adaptive_mode_arg = DeclareLaunchArgument(
@@ -91,7 +91,7 @@ def generate_launch_description():
     stair_up_lookahead_dist_arg = DeclareLaunchArgument(
         'stair_up_lookahead_dist', default_value='0.45', description='上楼梯前瞻距离 (m)')
     terminal_align_enter_dist_arg = DeclareLaunchArgument(
-        'terminal_align_enter_dist', default_value='0.20', description='允许进入终点转向对齐的距离 (m)')
+        'terminal_align_enter_dist', default_value='0.50', description='允许进入终点转向对齐的距离 (m)')
 
     global_node = Node(
         package='rl_nav_controller',

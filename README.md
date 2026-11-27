@@ -49,21 +49,21 @@ SRU 的典型数据链为：
 2. Global Planner 根据起点、目标和静态三维地形生成 `/global_path`。
 3. SRU 用路径累计弧长更新机器人进度，取机器人前方一定距离处的路径点作为局部目标。
 4. 转弯、狭窄通道或楼梯区域缩短前瞻距离，使机器人严格贴近路径。
-5. 平地逐步恢复至最大 1.0 m 前瞻，以提高速度、预留障碍物响应空间并减少路径左右摆动。
+5. 平地逐步恢复至最大 2.0 m 前瞻，以提高速度、预留障碍物响应空间并减少路径左右摆动。
 6. SRU 到达该任务点后上报 `/local_planner/status`，Task Manager 完成该点并下发下一点。
 
 当前关键默认值：
 
 | 参数 | 当前值/行为 | 来源 |
 |---|---:|---|
-| 最大前瞻距离 `lookahead_max` | 1.0 m | `rl_nav_controller_adaptive.py`、`config/global.yaml` |
+| 最大前瞻距离 `lookahead_max` | 2.0 m | `rl_nav_controller_adaptive.py`、`config/global.yaml` |
 | 最小前瞻距离 `lookahead_min` | 0.4 m | `rl_nav_controller_adaptive.py` |
 | 自适应输入 | 路径曲率 + 局部通道宽度 | `adaptive_mode: both` |
 | 转弯切换规则 | 到下一弯角的距离 `corner_dist` | `switch_mode: corner_dist` |
 | 弯角判定阈值 | 25°，保留 0.25 m 余量 | `corner_switch_thresh_deg`、`corner_switch_margin` |
 | 下行楼梯前瞻 | 0.40 m | `stair_lookahead_dist` |
 | 上行楼梯前瞻 | 0.45 m | `stair_up_lookahead_dist` |
-| 路径段到达半径 | 0.20 m | `segment_arrive_threshold` |
+| 路径段到达半径 | 0.45 m | `segment_arrive_threshold` |
 | 机器人停滞判定 | 4.0 s 内路径进度增量小于 0.1 m 且速度低于 0.1 m/s | `blocked_timeout` 及 `BlockedDetector` 默认值 |
 
 楼梯模式根据路径的三维坡度开启：下行阈值为 `slope < -0.20` 且高度下降至少 0.15 m；上行阈值为 `slope >= 0.20` 且高度上升至少 0.15 m。退出楼梯门控前需在平地继续保持一定路径距离，以避免在台阶边缘反复切换。
@@ -150,7 +150,7 @@ rotation    = identity
 | 主要目标输入 | `/goal_pose` | `/global_path` |
 | 目标坐标系 | 默认按 base 相对坐标处理 | 路径所在的世界或地图坐标 |
 | 任务控制 | 可通过 `/mission/control` 暂停、恢复 | `/global_path` 与 `/mission/control` 联合使用 |
-| 到点判定 | 相对点默认 0.10 m | 路径段默认 0.20 m |
+| 到点判定 | 相对点默认 0.10 m | 路径段默认 0.45 m |
 | 全局规划依赖 | 不依赖全局规划器 | 依赖全局规划器持续提供路径 |
 | 楼梯门控 | 不启用全局路径分段模式 | 默认启用上下楼梯门控 |
 | 主要用途 | VLN 单点跟随、局部功能测试 | 全栈任务中的长距离路径跟踪 |
@@ -335,7 +335,8 @@ Task Manager 当前接受以下最小 JSON schema：
 | SRU 状态心跳 | 1 Hz | 状态变化即时发布 |
 | SRU 相机超时 | 2.0 s | `running` 时断流则刹停并上报 `camera_lost` |
 | SRU 停滞判定 | 4.0 s | 路径进度和底盘速度均无有效变化时视为停滞 |
-| SRU 全局路径段到达 | 0.20 m | 到达后进入终点朝向对齐，再上报到达 |
+| SRU 全局路径段到达 | 0.45 m | 到达后按需进入终点朝向对齐，再上报到达 |
+| SRU 终点转身门槛 | 0.50 m 起转，0.60 m 放弃 | `terminal_align_enter_dist`、`terminal_align_abort_dist` |
 | SRU 终止朝向容差 | 0.26 rad（约 15°） | 连续两帧稳定后完成 |
 | SRU 终止朝向超时 | 5.0 s | 超时后结束朝向对齐流程 |
 | SRU VLN 目标流看门狗 | 默认关闭 | 设为正值后，无新 base 目标超过该时间即刹停 |
