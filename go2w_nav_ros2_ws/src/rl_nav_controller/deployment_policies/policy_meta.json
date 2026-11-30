@@ -1,0 +1,32 @@
+{
+  "source_checkpoint": "/home/yichangfeng/sru-path-aware/IsaacLab/logs/rsl_rl/b2w_navigation_mdpo/2026-11-28_10-22-18_b2w_pathfix_v1p4/model_3999.pt",
+  "iteration": 3999,
+  "num_actor_obs": 2697,
+  "num_critic_obs": 5834,
+  "num_actions": 3,
+  "path_length": 120,
+  "num_waypoints": 30,
+  "image_input_dims": [
+    64,
+    5,
+    8
+  ],
+  "rnn_hidden_size": 512,
+  "rnn_num_layers": 1,
+  "action_scale": [
+    1.5,
+    1.0,
+    1.0
+  ],
+  "obs_layout": [
+    "base_lin_vel:3",
+    "base_ang_vel:3",
+    "projected_gravity:3",
+    "last_action:3",
+    "target_position:4",
+    "distance_to_path:1",
+    "target_path:60",
+    "target_path_local:60",
+    "depth_image:2560"
+  ]
+}

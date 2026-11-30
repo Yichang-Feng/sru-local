@@ -12,6 +12,7 @@ setup(
         (os.path.join('share', package_name), ['package.xml']),
         (os.path.join('share', package_name, 'launch'), glob('launch/*.py')),
         (os.path.join('share', package_name, 'deployment_policies'), glob('deployment_policies/*.onnx')),
+        (os.path.join('share', package_name, 'deployment_policies'), glob('deployment_policies/*.json')),
         (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
     ],
     install_requires=[
@@ -34,6 +35,7 @@ setup(
             'rl_nav_controller = rl_nav_controller.rl_nav_controller:main',
             'rl_nav_controller_adaptive = rl_nav_controller.rl_nav_controller_adaptive:main',
             'rl_nav_controller_stairs = rl_nav_controller.rl_nav_controller_stairs:main',
+            'rl_nav_controller_pathaware = rl_nav_controller.rl_nav_controller_pathaware:main',
         ],
     },
 )

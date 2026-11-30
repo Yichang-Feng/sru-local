@@ -1,0 +1,756 @@
+#!/usr/bin/env python3
+"""Path-aware SRU local planner node (ROS 2).
+
+Same role as the old ``rl_nav_controller_stairs`` node -- subscribe to the global path, publish
+``/cmd_vel`` and ``/local_planner/status`` -- but the observation and the policy are the
+path-aware pair:
+
+    obs 2697 = [proprio 17 | path 120 | depth 2560]
+    path 120 = [target_path 60 | target_path_local 60]        (see path_obs.py)
+    policy.onnx      : obs -> pre-tanh action (3), with explicit h/c inputs and outputs
+    vae_encoder.onnx : 1x1x40x64 depth -> 1x64x5x8 features, flattened to 2560
+
+There is **no look-ahead / carrot point**: the network attends to the whole path. The node's job
+is to hand it the path exactly as the simulation encoded it and to keep the episode semantics
+(hidden-state reset per segment, goal dwell, watchdogs).
+
+Topics (defaults match ``config/path_aware.yaml`` and the sru-local stack):
+
+    in  : /global_path (nav_msgs/Path), /goal_3d (PoseStamped, optional override),
+          /odom (nav_msgs/Odometry), depth (sensor_msgs/Image),
+          /mission/control (std_msgs/String: pause/stop/resume/continue),
+          /motion_enabled (std_msgs/Bool: A/B gate from the chassis bridge)
+    out : /cmd_vel (geometry_msgs/Twist), /local_planner/status (std_msgs/String JSON),
+          /startNavi (std_msgs/Bool)
+
+Placement: copy this file into ``go2w_nav_ros2_ws/src/rl_nav_controller/rl_nav_controller/``
+next to ``path_obs.py``, and the two ONNX files into ``deployment_policies/``. The import and model
+fallbacks below also let it run straight from this repository.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from enum import Enum
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+import rclpy
+from cv_bridge import CvBridge
+from geometry_msgs.msg import PoseStamped, Twist
+from nav_msgs.msg import Odometry, Path
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import Image
+from std_msgs.msg import Bool, String
+
+try:  # installed package layout
+    from rl_nav_controller.path_obs import (
+        LOCAL_HORIZON_M,
+        OBS_DIM,
+        PathObsBuilder,
+        assemble_policy_obs,
+        goal_vector,
+    )
+except ImportError:  # running from the source tree
+    _here = os.path.dirname(os.path.abspath(__file__))
+    for _candidate in (_here, os.path.dirname(_here), os.path.dirname(os.path.dirname(_here))):
+        if _candidate not in sys.path:
+            sys.path.insert(0, _candidate)
+    from path_obs import (  # type: ignore[no-redef]
+        LOCAL_HORIZON_M,
+        OBS_DIM,
+        PathObsBuilder,
+        assemble_policy_obs,
+        goal_vector,
+    )
+
+try:
+    import tf2_ros
+
+    HAS_TF2 = True
+except ImportError:  # pragma: no cover - depends on the robot image
+    HAS_TF2 = False
+
+ACTION_SCALE = np.array([1.5, 1.0, 1.0], dtype=np.float64)
+SUPPORTED_PATH_FRAMES = {"", "world", "map", "odom"}
+
+
+class NavState(str, Enum):
+    """States reported on /local_planner/status (same vocabulary as the old node)."""
+
+    IDLE = "idle"
+    RUNNING = "running"
+    GOAL_REACHED = "goal_reached"
+    FAILED = "failed"
+    ERROR = "error"
+    STOPPED = "stopped"
+
+
+def _motion_enable_qos() -> QoSProfile:
+    """VOLATILE + RELIABLE: the chassis bridges publish these topics VOLATILE (see sru-local)."""
+    return QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE)
+
+
+def _concrete_shape(spec) -> tuple[int, ...]:
+    """ONNX Runtime reports symbolic dims as strings; the node always runs batch size 1."""
+    return tuple(d if isinstance(d, int) else 1 for d in spec.shape)
+
+
+def _as_bool(value) -> bool:
+    """YAML gives real bools, a launch file may hand over the string 'false'."""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def projected_gravity(quat: np.ndarray) -> np.ndarray:
+    """World gravity (0, 0, -1) expressed in the base frame -- the training ``projected_gravity``."""
+    w, x, y, z = quat
+    qv = np.array([-x, -y, -z], dtype=np.float64)
+    p = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    uv = np.cross(qv, p)
+    uuv = np.cross(qv, uv)
+    return p + 2.0 * (w * uv + uuv)
+
+
+class PathAwareController(Node):
+    """Path-aware tracking controller: global path + depth + odom -> velocity command."""
+
+    def __init__(self) -> None:
+        super().__init__("rl_nav_controller_pathaware")
+
+        # ---------------------------------------------------------------- parameters
+        self.path_topic = self.declare_parameter("path_topic", "/global_path").value
+        self.goal_topic = self.declare_parameter("goal_topic", "/goal_3d").value
+        self.stop_topic = self.declare_parameter("stop_topic", "/mission/control").value
+        self.status_topic = self.declare_parameter("status_topic", "/local_planner/status").value
+        self.status_msgs_format = str(self.declare_parameter("status_msgs_format", "list").value).lower()
+        self.report_failure = _as_bool(self.declare_parameter("report_failure", False).value)
+        self.cmd_vel_topic = self.declare_parameter("cmd_vel_topic", "/cmd_vel").value
+        self.start_navi_topic = self.declare_parameter("start_navi_topic", "/startNavi").value
+        self.motion_enable_topic = self.declare_parameter("motion_enable_topic", "/motion_enabled").value
+        self.odom_topic = self.declare_parameter("odom_topic", "/lio/robo/odom").value
+        self.depth_topic = self.declare_parameter("depth_topic", "/camera/depth/image_rect_raw").value
+        self.map_frame = self.declare_parameter("map_frame", "world").value
+        self.odom_twist_frame = str(self.declare_parameter("odom_twist_frame", "body").value).lower()
+
+        self.policy_onnx = self.declare_parameter("policy_onnx", "").value
+        self.depth_encoder_onnx = self.declare_parameter("depth_encoder_onnx", "").value
+        self.use_cuda = _as_bool(self.declare_parameter("use_cuda", True).value)
+
+        self.control_frequency = float(self.declare_parameter("control_frequency", 5.0).value)
+        self.min_depth = float(self.declare_parameter("min_depth", 0.25).value)
+        self.max_depth = float(self.declare_parameter("max_depth", 10.0).value)
+        self.invalid_depth_value = float(self.declare_parameter("invalid_depth_value", 0.0).value)
+
+        self.path_z_offset = float(self.declare_parameter("path_z_offset", 0.5).value)
+        self.goal_z_offset = float(self.declare_parameter("goal_z_offset", 0.5).value)
+        self.local_horizon_m = float(self.declare_parameter("local_horizon_m", LOCAL_HORIZON_M).value)
+
+        self.camera_timeout = float(self.declare_parameter("camera_timeout", 0.5).value)
+        self.odom_timeout = float(self.declare_parameter("odom_timeout", 0.5).value)
+        self.blocked_timeout = float(self.declare_parameter("blocked_timeout", 4.0).value)
+        self.blocked_min_progress = float(self.declare_parameter("blocked_min_progress", 0.1).value)
+        self.blocked_speed = float(self.declare_parameter("blocked_speed", 0.1).value)
+        self.off_path_limit = float(self.declare_parameter("off_path_limit", 1.6).value)
+        self.off_path_timeout = float(self.declare_parameter("off_path_timeout", 2.0).value)
+        self.segment_timeout = float(self.declare_parameter("segment_timeout", 180.0).value)
+
+        self.goal_radius = float(self.declare_parameter("goal_radius", 0.8).value)
+        self.goal_speed = float(self.declare_parameter("goal_speed", 0.25).value)
+        self.goal_dwell_steps = int(self.declare_parameter("goal_dwell_steps", 8).value)
+
+        self.alpha_vx = float(self.declare_parameter("action_alpha_vx", 0.1).value)
+        self.alpha_vy = float(self.declare_parameter("action_alpha_vy", 0.5).value)
+        self.alpha_wz = float(self.declare_parameter("action_alpha_wz", 0.5).value)
+        self.auto_unlock_bridge = _as_bool(self.declare_parameter("auto_unlock_bridge", True).value)
+
+        # ---------------------------------------------------------------- models
+        policy_path = self._resolve_model(self.policy_onnx, "policy.onnx")
+        encoder_path = self._resolve_model(self.depth_encoder_onnx, "vae_encoder.onnx")
+        self._policy_name = os.path.basename(policy_path)
+        self._encoder_name = os.path.basename(encoder_path)
+
+        self.policy_session, policy_inputs = self._load_session(policy_path)
+        self.depth_session, depth_inputs = self._load_session(encoder_path)
+
+        self._obs_name = "obs"
+        self._h_name = "h_in"
+        self._c_name = "c_in"
+        for name in (self._obs_name, self._h_name, self._c_name):
+            if name not in policy_inputs:
+                raise RuntimeError(f"policy.onnx has no '{name}' input (got {list(policy_inputs)})")
+        self._h = np.zeros(policy_inputs[self._h_name], dtype=np.float32)
+        self._c = np.zeros(policy_inputs[self._c_name], dtype=np.float32)
+        self._depth_input = next(iter(depth_inputs))
+
+        # ---------------------------------------------------------------- state
+        self.state = NavState.IDLE
+        self.error_msg = ""
+        self.last_state_change_time = time.monotonic()
+        self.goal_reached_latched = False
+        self.user_pause_latched = False
+        self.chassis_motion_enabled = True
+
+        self.robot_pos_w = None
+        self.robot_quat_w = None
+        self.robot_lin_vel = np.zeros(3, dtype=np.float64)
+        self.robot_ang_vel = np.zeros(3, dtype=np.float64)
+        self.odom_time = None
+        self.odom_ready = False
+        self.odom_twist_is_body = self.odom_twist_frame == "body"
+
+        self.depth_image = None
+        self.last_depth_time = None
+        self.last_control_time = 0.0
+
+        self.raw_path_w = None  # planner points in world, terrain-surface z
+        self.segment_goal_w = None
+        self.goal_override_w = None
+        self.segment_start_time = None
+        self.segment_id = 0
+
+        self.goal_dwell_count = 0
+        self.blocked_ref_time = time.monotonic()
+        self.blocked_ref_progress = 0.0
+        self.off_path_since = None
+        self.last_action = np.zeros(3, dtype=np.float64)
+        self.prev_cmd = np.zeros(3, dtype=np.float64)
+        self._start_navi_sent = False
+        self._goal_reached_time = None
+        self._tf_buffer = None
+        self._tf_listener = None
+
+        self.path_builder = PathObsBuilder(z_offset=self.path_z_offset, horizon_m=self.local_horizon_m)
+
+        # ---------------------------------------------------------------- ROS I/O
+        self.bridge = CvBridge()
+        self.cmd_vel_pub = self.create_publisher(Twist, self.cmd_vel_topic, 10)
+        self.status_pub = self.create_publisher(String, self.status_topic, 10)
+        self.start_navi_pub = self.create_publisher(Bool, self.start_navi_topic, 10)
+
+        self.create_subscription(Path, self.path_topic, self.global_path_callback, 10)
+        self.create_subscription(PoseStamped, self.goal_topic, self.goal_callback, 10)
+        self.create_subscription(Odometry, self.odom_topic, self.odom_callback, 10)
+        self.create_subscription(Image, self.depth_topic, self.depth_callback, 10)
+        self.create_subscription(String, self.stop_topic, self.mission_control_callback, 10)
+        self.create_subscription(
+            Bool, self.motion_enable_topic, self.motion_enable_callback, _motion_enable_qos()
+        )
+
+        self._last_status_time = 0.0
+        self.create_timer(0.1, self.health_timer)  # 10 Hz watchdog + braking + 1 Hz status
+
+        self.get_logger().info(
+            f"[PathAware] ready: policy={self._policy_name}, encoder={self._encoder_name}, "
+            f"{self.control_frequency:.1f} Hz, obs={OBS_DIM}"
+        )
+
+    # ------------------------------------------------------------------ model helpers
+    def _resolve_model(self, explicit: str, filename: str) -> str:
+        """Find the ONNX file: explicit param, ../models, then deployment_policies / share."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates = []
+        if explicit:
+            candidates.append(explicit)
+        candidates += [
+            os.path.normpath(os.path.join(here, "..", "models", filename)),
+            os.path.join(here, "deployment_policies", filename),
+            os.path.join(os.path.dirname(here), "deployment_policies", filename),
+        ]
+        try:
+            from ament_index_python.packages import get_package_share_directory
+
+            candidates.append(
+                os.path.join(get_package_share_directory("rl_nav_controller"), "deployment_policies", filename)
+            )
+        except Exception:
+            pass
+        for path in candidates:
+            if os.path.isfile(path):
+                return path
+        raise RuntimeError(f"{filename} not found; looked in: {candidates}")
+
+    def _load_session(self, path: str):
+        available = ort.get_available_providers()
+        providers = ["CPUExecutionProvider"]
+        if self.use_cuda and "CUDAExecutionProvider" in available:
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        session = ort.InferenceSession(path, providers=providers)
+        shapes = {spec.name: _concrete_shape(spec) for spec in session.get_inputs()}
+        warmup = {name: np.zeros(shape, dtype=np.float32) for name, shape in shapes.items()}
+        session.run(None, warmup)  # fail fast on a broken graph
+        self.get_logger().info(f"[PathAware] loaded {os.path.basename(path)} ({providers[0]})")
+        return session, shapes
+
+    # ------------------------------------------------------------------ topic callbacks
+    def odom_callback(self, msg: Odometry) -> None:
+        self.robot_pos_w = np.array(
+            [msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z], dtype=np.float64
+        )
+        self.robot_quat_w = np.array(
+            [
+                msg.pose.pose.orientation.w,
+                msg.pose.pose.orientation.x,
+                msg.pose.pose.orientation.y,
+                msg.pose.pose.orientation.z,
+            ],
+            dtype=np.float64,
+        )
+        lin = np.array(
+            [msg.twist.twist.linear.x, msg.twist.twist.linear.y, msg.twist.twist.linear.z], dtype=np.float64
+        )
+        ang = np.array(
+            [msg.twist.twist.angular.x, msg.twist.twist.angular.y, msg.twist.twist.angular.z], dtype=np.float64
+        )
+        if not self.odom_twist_is_body:
+            q_inv = _quat_conj(self.robot_quat_w)
+            lin = _rotate(lin, q_inv)
+            ang = _rotate(ang, q_inv)
+        self.robot_lin_vel = lin
+        self.robot_ang_vel = ang
+        self.odom_time = time.monotonic()
+        self.odom_ready = True
+
+        if not self._start_navi_sent and self.auto_unlock_bridge:
+            self.start_navi_pub.publish(Bool(data=True))
+            self._start_navi_sent = True
+            self.get_logger().info(f"[PathAware] first odom received: {self.start_navi_topic}=True")
+
+        if self.state == NavState.ERROR and self.error_msg == "odom_lost" and self.path_builder.has_path:
+            self.set_state(NavState.RUNNING, reason="odometry recovered")
+
+    def goal_callback(self, msg: PoseStamped) -> None:
+        """Optional goal override; the path endpoint is the default segment goal."""
+        self.goal_override_w = np.array(
+            [msg.pose.position.x, msg.pose.position.y, msg.pose.position.z + self.goal_z_offset],
+            dtype=np.float64,
+        )
+        if not self.path_builder.has_path:
+            self.get_logger().warn(
+                f"[PathAware] {self.goal_topic} received but no global path is latched; "
+                "path-aware tracking needs /global_path"
+            )
+
+    def global_path_callback(self, msg: Path) -> None:
+        if not msg.poses:
+            self.brake()
+            self.path_builder.clear()
+            self.raw_path_w = None
+            self.segment_goal_w = None
+            self.set_state(NavState.STOPPED, reason="empty path (task cancelled)")
+            return
+
+        if self.state == NavState.ERROR and self.error_msg == "camera_lost" and self.report_failure:
+            self.get_logger().error("[PathAware] path rejected: camera is lost")
+            return
+
+        try:
+            points = self._path_points_in_map(msg, msg.header.frame_id.strip())
+        except Exception as exc:  # keep the old path on a bad message
+            self.get_logger().error(f"[PathAware] path rejected: {exc}")
+            return
+        if points is None or len(points) < 2:
+            self.get_logger().error("[PathAware] path rejected: need at least 2 distinct points")
+            return
+
+        new_goal = np.array(
+            [points[-1, 0], points[-1, 1], points[-1, 2] + self.goal_z_offset], dtype=np.float64
+        )
+        is_new_segment = (
+            not self.path_builder.has_path
+            or self.segment_goal_w is None
+            or float(np.linalg.norm((new_goal - self.segment_goal_w)[:2])) > 0.5
+        )
+
+        pose = (self.robot_pos_w, self.robot_quat_w) if self.odom_ready else None
+        try:
+            self.path_builder.set_path(points, pose=pose)
+        except ValueError as exc:
+            self.get_logger().error(f"[PathAware] path rejected: {exc}")
+            return
+
+        self.raw_path_w = points
+        self.segment_goal_w = new_goal
+        self.goal_override_w = None
+        self.segment_start_time = time.monotonic()
+        if is_new_segment:
+            self.segment_id += 1
+            self._reset_segment_state()
+            self.get_logger().info(
+                f"[PathAware] new segment #{self.segment_id}: {len(points)} points, "
+                f"{self.path_builder.geometry.length:.1f} m, goal=({new_goal[0]:.2f},{new_goal[1]:.2f})"
+            )
+        else:
+            self._reset_progress_watchdogs()
+            self.get_logger().info(
+                f"[PathAware] path replanned within the segment ({len(points)} points); hidden state kept"
+            )
+
+        if self.chassis_motion_enabled and not self.user_pause_latched:
+            self.set_state(NavState.RUNNING, reason="global path received")
+        else:
+            self.set_state(NavState.STOPPED, reason="global path received while paused")
+
+    def mission_control_callback(self, msg: String) -> None:
+        raw = msg.data.strip()
+        cmd = raw.lower()
+        if raw.startswith("{") and raw.endswith("}"):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    cmd = str(
+                        parsed.get("command") or parsed.get("action") or parsed.get("cmd") or raw
+                    ).strip().lower()
+            except Exception:
+                pass
+
+        if cmd in ("pause", "stop"):
+            self.user_pause_latched = True
+            self.brake()
+            self.set_state(NavState.STOPPED, reason=f"/mission/control '{cmd}'")
+        elif cmd in ("resume", "continue"):
+            self.user_pause_latched = False
+            if self.state == NavState.ERROR:
+                self.get_logger().error("[PathAware] cannot resume from error; recover the sensor first")
+            elif self.path_builder.has_path:
+                self._reset_progress_watchdogs()
+                self.segment_start_time = time.monotonic()
+                self.set_state(NavState.RUNNING, reason=f"/mission/control '{cmd}' (resumed)")
+            else:
+                self.set_state(NavState.IDLE, reason="resume with no latched path")
+        else:
+            self.get_logger().warn(f"[PathAware] unknown mission command '{msg.data}'")
+
+    def motion_enable_callback(self, msg: Bool) -> None:
+        enabled = bool(msg.data)
+        self.chassis_motion_enabled = enabled
+        self.get_logger().info(f"[PathAware] {self.motion_enable_topic}={enabled}")
+        if not enabled:
+            self.brake()
+            self._reset_progress_watchdogs()
+            return
+        if self.state == NavState.RUNNING and self.path_builder.has_path:
+            self._reset_progress_watchdogs()
+
+    def depth_callback(self, msg: Image) -> None:
+        self.last_depth_time = time.monotonic()
+        if self.state == NavState.ERROR and self.error_msg == "camera_lost" and self.path_builder.has_path:
+            self.set_state(NavState.RUNNING, reason="camera depth recovered")
+
+        if not self.odom_ready:
+            self.get_logger().warn(
+                "[PathAware] depth received before odometry; skipping", throttle_duration_sec=2.0
+            )
+            return
+
+        try:
+            self.depth_image = self._prepare_depth(msg)
+        except Exception as exc:
+            self.get_logger().error(f"[PathAware] depth conversion failed: {exc}")
+            return
+
+        now = time.monotonic()
+        if now - self.last_control_time < 1.0 / self.control_frequency:
+            return
+        self.last_control_time = now
+        try:
+            self.control_step()
+        except Exception as exc:  # never leave the last command latched on a policy/obs failure
+            self.get_logger().error(f"[PathAware] control step failed: {exc}")
+            self.brake()
+
+    # ------------------------------------------------------------------ control loop
+    def control_step(self) -> None:
+        if self.state != NavState.RUNNING or not self.chassis_motion_enabled:
+            self.brake()
+            return
+        if not self.path_builder.has_path or self.depth_image is None:
+            self.brake()
+            return
+
+        now = time.monotonic()
+        if self.odom_time is None or now - self.odom_time > self.odom_timeout:
+            self._fail_or_log("odom_lost", "odometry timeout")
+            self.brake()
+            return
+        if self.last_depth_time is None or now - self.last_depth_time > self.camera_timeout:
+            self._fail_or_log("camera_lost", "depth frame timeout")
+            self.brake()
+            return
+
+        step = self.path_builder.step(self.robot_pos_w, self.robot_quat_w)
+        goal_w = self._active_goal()
+        speed = float(np.linalg.norm(self.robot_lin_vel[:2]))
+
+        # Goal dwell: 8 consecutive steps inside 0.8 m and slower than 0.25 m/s (training's rule).
+        dist_goal = float(np.linalg.norm((self.robot_pos_w - goal_w)[:2]))
+        if dist_goal <= self.goal_radius and speed < self.goal_speed:
+            self.goal_dwell_count += 1
+        else:
+            self.goal_dwell_count = 0
+        if self.goal_dwell_count >= self.goal_dwell_steps:
+            self._finish_segment("goal reached")
+            return
+
+        if not self._check_watchdogs(now, step, speed):
+            self.brake()
+            return
+
+        depth_embedding = self._depth_embedding(self.depth_image)
+        proprio12 = np.concatenate(
+            [self.robot_lin_vel, self.robot_ang_vel, projected_gravity(self.robot_quat_w), self.last_action]
+        )
+        obs = assemble_policy_obs(
+            proprio12,
+            goal_vector(goal_w, self.robot_pos_w, self.robot_quat_w),
+            step.distance_to_path,
+            step.target_path,
+            step.target_path_local,
+            depth_embedding,
+        )
+
+        actions = self.policy_session.run(
+            None,
+            {self._obs_name: obs[np.newaxis].astype(np.float32), self._h_name: self._h, self._c_name: self._c},
+        )
+        raw_action = np.asarray(actions[0], dtype=np.float64).reshape(3)
+        self._h = np.asarray(actions[1], dtype=np.float32)
+        self._c = np.asarray(actions[2], dtype=np.float32)
+        self.last_action = raw_action
+
+        cmd = np.tanh(raw_action) * ACTION_SCALE
+        alpha = np.array([self.alpha_vx, self.alpha_vy, self.alpha_wz], dtype=np.float64)
+        self.prev_cmd = alpha * self.prev_cmd + (1.0 - alpha) * cmd
+        self._publish_cmd(self.prev_cmd)
+
+    def _check_watchdogs(self, now: float, step, speed: float) -> bool:
+        """Return False when the tick must not drive the robot."""
+        if self.segment_start_time is not None and now - self.segment_start_time > self.segment_timeout:
+            self._fail_or_log("segment_timeout", "segment timeout")
+            return False
+
+        if abs(step.s_track - self.blocked_ref_progress) > self.blocked_min_progress:
+            self.blocked_ref_progress = step.s_track
+            self.blocked_ref_time = now
+        elif now - self.blocked_ref_time > self.blocked_timeout and speed < self.blocked_speed:
+            self._fail_or_log("blocked", "no progress along the path")
+            return False
+
+        if step.distance_to_path > self.off_path_limit:
+            if self.off_path_since is None:
+                self.off_path_since = now
+            elif now - self.off_path_since > self.off_path_timeout:
+                self._fail_or_log("off_path", f"distance to path {step.distance_to_path:.2f} m")
+                return False
+        else:
+            self.off_path_since = None
+        return True
+
+    # ------------------------------------------------------------------ segment lifecycle
+    def _reset_segment_state(self) -> None:
+        """A new segment is a new training episode: zero memory, last action and filter state."""
+        self._h = np.zeros_like(self._h)
+        self._c = np.zeros_like(self._c)
+        self.last_action = np.zeros(3, dtype=np.float64)
+        self.prev_cmd = np.zeros(3, dtype=np.float64)
+        self.goal_dwell_count = 0
+        self._reset_progress_watchdogs()
+
+    def _reset_progress_watchdogs(self) -> None:
+        self.blocked_ref_time = time.monotonic()
+        self.blocked_ref_progress = self.path_builder.s_track if self.path_builder.has_path else 0.0
+        self.off_path_since = None
+        self.goal_dwell_count = 0
+
+    def _finish_segment(self, reason: str) -> None:
+        self.brake()
+        self._h = np.zeros_like(self._h)
+        self._c = np.zeros_like(self._c)
+        self.last_action = np.zeros(3, dtype=np.float64)
+        self.path_builder.clear()
+        self.raw_path_w = None
+        self.segment_goal_w = None
+        self.goal_override_w = None
+        self.set_state(NavState.GOAL_REACHED, reason=reason)
+        self.get_logger().info(f"[PathAware] {reason}: braked, state -> goal_reached")
+        self._goal_reached_time = time.monotonic()
+
+    def _active_goal(self) -> np.ndarray:
+        if self.goal_override_w is not None:
+            return self.goal_override_w
+        return self.segment_goal_w
+
+    # ------------------------------------------------------------------ state and status
+    def set_state(self, new_state: NavState, reason: str = "", error_msg: str = "") -> None:
+        if self.state == NavState.STOPPED and new_state == NavState.FAILED:
+            self.get_logger().warn("[PathAware] refused stopped -> failed; resume explicitly")
+            return
+        if new_state == NavState.FAILED and not self.chassis_motion_enabled:
+            self.get_logger().warn("[PathAware] ignored failed while the motion gate is closed")
+            return
+        if self.state != new_state or (new_state == NavState.ERROR and error_msg != self.error_msg):
+            old = self.state
+            self.state = new_state
+            self.last_state_change_time = time.monotonic()
+            self.error_msg = error_msg if new_state == NavState.ERROR else ""
+            self.goal_reached_latched = new_state == NavState.GOAL_REACHED
+            self.get_logger().info(
+                f"[PathAware] {old.value} -> {new_state.value}" + (f" ({reason})" if reason else "")
+            )
+            self.publish_status()
+
+    def _fail_or_log(self, error_msg: str, reason: str) -> None:
+        if self.report_failure:
+            new_state = NavState.ERROR if error_msg in ("camera_lost", "odom_lost") else NavState.FAILED
+            self.set_state(new_state, reason=reason, error_msg=error_msg)
+        else:
+            self.get_logger().warn(
+                f"[PathAware] watchdog ({error_msg}): {reason}; failure reporting disabled"
+            )
+
+    def format_status_json(self) -> str:
+        state_value = self.state.value
+        is_error = self.state == NavState.ERROR and bool(self.error_msg)
+        if not self.report_failure and self.state in (NavState.ERROR, NavState.FAILED):
+            state_value = NavState.RUNNING.value if self.path_builder.has_path else NavState.IDLE.value
+            is_error = False
+        if self.status_msgs_format in ("string_brackets", "string_array"):
+            msgs = json.dumps([self.error_msg]) if is_error else "[]"
+        elif self.status_msgs_format in ("empty_string", "string_empty", "empty"):
+            msgs = self.error_msg if is_error else ""
+        elif self.status_msgs_format == "brackets_all":
+            msgs = f"[{self.error_msg}]" if is_error else "[]"
+        else:
+            msgs = [self.error_msg] if is_error else []
+        return json.dumps({"state": state_value, "msgs": msgs}, separators=(",", ":"))
+
+    def publish_status(self) -> None:
+        self.status_pub.publish(String(data=self.format_status_json()))
+
+    # ------------------------------------------------------------------ timers and helpers
+    def health_timer(self) -> None:
+        now = time.monotonic()
+        if self.state == NavState.RUNNING:
+            # A stale camera/odom stops the 5 Hz loop, which would otherwise leave the last
+            # command latched. Brake here regardless of `report_failure`.
+            depth_stale = self.last_depth_time is None or now - self.last_depth_time > self.camera_timeout
+            odom_stale = self.odom_time is None or now - self.odom_time > self.odom_timeout
+            if depth_stale or odom_stale:
+                self.brake()
+
+        if self.state != NavState.RUNNING and self.path_builder.has_path:
+            # Keep the robot still while paused / failed / errored, and refresh the stall window
+            # so an operator pause can never turn into a blocked verdict.
+            self.brake()
+            self.blocked_ref_time = now
+            self.blocked_ref_progress = self.path_builder.s_track
+
+        if (
+            self.state == NavState.GOAL_REACHED
+            and self._goal_reached_time is not None
+            and now - self._goal_reached_time > 1.0
+        ):
+            self.set_state(NavState.IDLE, reason="goal_reached reported")
+
+        if now - self._last_status_time >= 1.0:
+            self._last_status_time = now
+            if self.state != NavState.GOAL_REACHED:
+                self.publish_status()
+
+    def _path_points_in_map(self, msg: Path, frame: str) -> np.ndarray | None:
+        if frame in SUPPORTED_PATH_FRAMES or frame == self.map_frame:
+            return np.array(
+                [[p.pose.position.x, p.pose.position.y, p.pose.position.z] for p in msg.poses],
+                dtype=np.float64,
+            )
+        if not HAS_TF2:
+            raise RuntimeError(f"path frame '{frame}' != '{self.map_frame}' and tf2 is unavailable")
+        if self._tf_buffer is None:
+            import tf2_geometry_msgs  # noqa: F401  (registers PoseStamped support)
+
+            self._tf_buffer = tf2_ros.Buffer()
+            self._tf_listener = tf2_ros.TransformListener(self._tf_buffer, self)
+        time.sleep(0.05)
+        points = []
+        for pose in msg.poses:
+            transformed = self._tf_buffer.transform(pose, self.map_frame, timeout=Duration(seconds=0.1))
+            points.append(
+                [transformed.pose.position.x, transformed.pose.position.y, transformed.pose.position.z]
+            )
+        return np.asarray(points, dtype=np.float64)
+
+    def _prepare_depth(self, msg: Image) -> np.ndarray:
+        """Depth image -> metres, clipped like the simulation -> 1x1x40x64 float32."""
+        array = self.bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough")
+        encoding = getattr(msg, "encoding", "")
+        if encoding in ("16UC1", "mono16"):
+            array = array.astype(np.float32) / 1000.0
+        else:
+            array = array.astype(np.float32)
+
+        finite = np.isfinite(array)
+        far = ~finite | (array > self.max_depth)
+        near = finite & (array < self.min_depth)
+        array[far] = self.invalid_depth_value
+        array[near] = self.invalid_depth_value
+        resized = cv2.resize(array, (64, 40), interpolation=cv2.INTER_LINEAR)
+        return resized[np.newaxis, np.newaxis, :, :].astype(np.float32)
+
+    def _depth_embedding(self, depth: np.ndarray) -> np.ndarray:
+        features = self.depth_session.run(None, {self._depth_input: depth})[0]
+        return np.asarray(features, dtype=np.float64).reshape(-1)
+
+    def _publish_cmd(self, cmd: np.ndarray) -> None:
+        twist = Twist()
+        twist.linear.x = float(cmd[0])
+        twist.linear.y = float(cmd[1])
+        twist.angular.z = float(cmd[2])
+        self.cmd_vel_pub.publish(twist)
+
+    def brake(self) -> None:
+        self.prev_cmd = np.zeros(3, dtype=np.float64)
+        self._publish_cmd(self.prev_cmd)
+
+    def destroy_node(self) -> bool:
+        self.brake()
+        if self.auto_unlock_bridge:
+            self.start_navi_pub.publish(Bool(data=False))
+        return super().destroy_node()
+
+
+def _quat_conj(q: np.ndarray) -> np.ndarray:
+    return np.array([q[0], -q[1], -q[2], -q[3]], dtype=np.float64)
+
+
+def _rotate(points: np.ndarray, quat: np.ndarray) -> np.ndarray:
+    w, x, y, z = quat
+    qvec = np.array([x, y, z], dtype=np.float64)
+    uv = np.cross(qvec, points)
+    uuv = np.cross(qvec, uv)
+    return points + 2.0 * (w * uv + uuv)
+
+
+def main(args=None) -> None:
+    rclpy.init(args=args)
+    node = PathAwareController()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        try:
+            rclpy.try_shutdown()
+        except AttributeError:  # very old rclpy
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

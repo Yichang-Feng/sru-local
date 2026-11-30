@@ -1,0 +1,51 @@
+# Path-aware SRU 局部规划器参数（rl_nav_controller_pathaware）
+# 用法：ros2 run rl_nav_controller rl_nav_controller_pathaware --ros-args --params-file config/path_aware.yaml
+rl_nav_controller:
+  ros__parameters:
+    # --- 上层任务 / 状态接口（与旧 SRU 全局模式一致）---
+    path_topic: /global_path
+    goal_topic: /goal_3d
+    stop_topic: /mission/control
+    status_topic: /local_planner/status
+    status_msgs_format: list
+    report_failure: false
+
+    # --- 底盘 / 感知 ---
+    cmd_vel_topic: /cmd_vel
+    start_navi_topic: /startNavi
+    motion_enable_topic: /motion_enabled
+    odom_topic: /lio/robo/odom
+    odom_twist_frame: body
+    depth_topic: /camera/depth/image_rect_raw
+    map_frame: world
+    min_depth: 0.25
+    max_depth: 10.0
+    invalid_depth_value: 0.0
+
+    # --- 模型（留空则在 ../models 与 deployment_policies 中查找）---
+    policy_onnx: ""
+    depth_encoder_onnx: ""
+    use_cuda: true
+
+    # --- 观测 / 路径 ---
+    path_z_offset: 0.5
+    goal_z_offset: 0.5
+    local_horizon_m: 6.0
+    control_frequency: 5.0
+
+    # --- 安全 / 生命周期 ---
+    camera_timeout: 0.5
+    odom_timeout: 0.5
+    blocked_timeout: 4.0
+    blocked_min_progress: 0.1
+    blocked_speed: 0.1
+    off_path_limit: 1.6
+    off_path_timeout: 2.0
+    segment_timeout: 180.0
+    goal_radius: 0.8
+    goal_speed: 0.25
+    goal_dwell_steps: 8
+    action_alpha_vx: 0.1
+    action_alpha_vy: 0.5
+    action_alpha_wz: 0.5
+    auto_unlock_bridge: true

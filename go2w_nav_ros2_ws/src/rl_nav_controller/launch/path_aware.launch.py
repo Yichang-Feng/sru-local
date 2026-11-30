@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""path_aware.launch.py -- path-aware SRU local planner (rl_nav_controller_pathaware).
+
+Starts only the local controller: the global planner, the chassis bridge, localization and the
+camera are provided by the rest of the stack, exactly like ``sru_global.launch.py``.
+
+Inputs : /global_path (nav_msgs/Path), /goal_3d (PoseStamped, optional), /odom (nav_msgs/Odometry),
+         depth (sensor_msgs/Image), /mission/control (std_msgs/String), /motion_enabled (Bool)
+Outputs: /cmd_vel (geometry_msgs/Twist), /local_planner/status (std_msgs/String JSON)
+
+Usage:
+    ros2 launch rl_nav_controller path_aware.launch.py
+    ros2 launch rl_nav_controller path_aware.launch.py use_cuda:=false report_failure:=true
+"""
+
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+
+def _arg(name, default, description):
+    return DeclareLaunchArgument(name, default_value=str(default), description=description)
+
+
+def generate_launch_description() -> LaunchDescription:
+    arguments = [
+        # global interface
+        _arg("path_topic", "/global_path", "全局分段路径 (nav_msgs/Path)"),
+        _arg("goal_topic", "/goal_3d", "目标点覆盖 (PoseStamped，可选；默认用路径终点)"),
+        _arg("stop_topic", "/mission/control", "任务控制 (std_msgs/String: pause/stop/resume/continue)"),
+        _arg("status_topic", "/local_planner/status", "状态上报 (std_msgs/String JSON)"),
+        _arg("status_msgs_format", "list", "status.msgs 格式: list | string_brackets | empty_string | brackets_all"),
+        _arg("report_failure", "false", "看门狗触发时是否上报 failed/error（默认只记录）"),
+        # chassis / perception
+        _arg("cmd_vel_topic", "/cmd_vel", "速度指令输出"),
+        _arg("start_navi_topic", "/startNavi", "底盘安全总闸"),
+        _arg("motion_enable_topic", "/motion_enabled", "手柄 A/B 运动门"),
+        _arg("odom_topic", "/lio/robo/odom", "里程计 (nav_msgs/Odometry)"),
+        _arg("odom_twist_frame", "body", "odom twist 所在坐标系: body | world"),
+        _arg("depth_topic", "/camera/depth/image_rect_raw", "深度图 (sensor_msgs/Image)"),
+        _arg("map_frame", "world", "路径/位姿的世界坐标系名"),
+        _arg("min_depth", "0.25", "最小有效深度 (m)"),
+        _arg("max_depth", "10.0", "最大有效深度 (m)"),
+        _arg("invalid_depth_value", "0.0", "无效/过近深度的填充值（训练用 0.0）"),
+        # models
+        _arg("policy_onnx", "", "policy.onnx；留空则在 ../models 与 deployment_policies 中查找"),
+        _arg("depth_encoder_onnx", "", "vae_encoder.onnx；留空则同上"),
+        _arg("use_cuda", "true", "ONNX Runtime 优先使用 CUDA provider"),
+        # observation / path
+        _arg("path_z_offset", "0.5", "路径 z 抬高量 (m)，训练值 0.5"),
+        _arg("goal_z_offset", "0.5", "目标点 z 抬高量 (m)，训练为 U(0.2,0.8) 的中值"),
+        _arg("local_horizon_m", "6.0", "局部路径窗口长度 (m)"),
+        _arg("control_frequency", "5.0", "策略推理频率 (Hz)，训练为 5 Hz"),
+        # safety / lifecycle
+        _arg("camera_timeout", "0.5", "深度帧超时 (s)"),
+        _arg("odom_timeout", "0.5", "里程计超时 (s)"),
+        _arg("blocked_timeout", "4.0", "停滞判定窗口 (s)"),
+        _arg("off_path_limit", "1.6", "离路径上限 (m)，训练最宽支付门 1.6 m"),
+        _arg("off_path_timeout", "2.0", "离路径持续超限时间 (s)"),
+        _arg("segment_timeout", "180.0", "单段任务超时 (s)"),
+        _arg("goal_radius", "0.8", "到点半径 (m)，训练成功判据"),
+        _arg("goal_speed", "0.25", "到点速度阈值 (m/s)，训练成功判据"),
+        _arg("goal_dwell_steps", "8", "到点连续步数，训练成功判据"),
+        _arg("action_alpha_vx", "0.1", "指令低通系数 vx（训练 alpha∈[0.1,0.6]）"),
+        _arg("action_alpha_vy", "0.5", "指令低通系数 vy"),
+        _arg("action_alpha_wz", "0.5", "指令低通系数 wz"),
+        _arg("auto_unlock_bridge", "true", "首次收到里程计后置 /startNavi=True；退出时置 False"),
+    ]
+
+    node = Node(
+        package="rl_nav_controller",
+        executable="rl_nav_controller_pathaware",
+        name="rl_nav_controller",
+        output="screen",
+        parameters=[
+            {
+                "path_topic": LaunchConfiguration("path_topic"),
+                "goal_topic": LaunchConfiguration("goal_topic"),
+                "stop_topic": LaunchConfiguration("stop_topic"),
+                "status_topic": LaunchConfiguration("status_topic"),
+                "status_msgs_format": LaunchConfiguration("status_msgs_format"),
+                "report_failure": LaunchConfiguration("report_failure"),
+                "cmd_vel_topic": LaunchConfiguration("cmd_vel_topic"),
+                "start_navi_topic": LaunchConfiguration("start_navi_topic"),
+                "motion_enable_topic": LaunchConfiguration("motion_enable_topic"),
+                "odom_topic": LaunchConfiguration("odom_topic"),
+                "odom_twist_frame": LaunchConfiguration("odom_twist_frame"),
+                "depth_topic": LaunchConfiguration("depth_topic"),
+                "map_frame": LaunchConfiguration("map_frame"),
+                "min_depth": LaunchConfiguration("min_depth"),
+                "max_depth": LaunchConfiguration("max_depth"),
+                "invalid_depth_value": LaunchConfiguration("invalid_depth_value"),
+                "policy_onnx": LaunchConfiguration("policy_onnx"),
+                "depth_encoder_onnx": LaunchConfiguration("depth_encoder_onnx"),
+                "use_cuda": LaunchConfiguration("use_cuda"),
+                "path_z_offset": LaunchConfiguration("path_z_offset"),
+                "goal_z_offset": LaunchConfiguration("goal_z_offset"),
+                "local_horizon_m": LaunchConfiguration("local_horizon_m"),
+                "control_frequency": LaunchConfiguration("control_frequency"),
+                "camera_timeout": LaunchConfiguration("camera_timeout"),
+                "odom_timeout": LaunchConfiguration("odom_timeout"),
+                "blocked_timeout": LaunchConfiguration("blocked_timeout"),
+                "off_path_limit": LaunchConfiguration("off_path_limit"),
+                "off_path_timeout": LaunchConfiguration("off_path_timeout"),
+                "segment_timeout": LaunchConfiguration("segment_timeout"),
+                "goal_radius": LaunchConfiguration("goal_radius"),
+                "goal_speed": LaunchConfiguration("goal_speed"),
+                "goal_dwell_steps": LaunchConfiguration("goal_dwell_steps"),
+                "action_alpha_vx": LaunchConfiguration("action_alpha_vx"),
+                "action_alpha_vy": LaunchConfiguration("action_alpha_vy"),
+                "action_alpha_wz": LaunchConfiguration("action_alpha_wz"),
+                "auto_unlock_bridge": LaunchConfiguration("auto_unlock_bridge"),
+            }
+        ],
+    )
+
+    return LaunchDescription(arguments + [node])
