@@ -6,9 +6,10 @@
 #   [1] 底盘桥：go2w_bridge（存在时）或 unitree_bridge
 #   [2] Livox MID-360 雷达驱动
 #   [3] Super-LIO 定位（map_localization.py，缺失时回退 relocation.py）
-#   [4] 深度相机：Intel RealSense（默认）或 ZED（--zed / --zed-model zedx）
-#   [5] 相机静态 TF（可关）
-#   [6] 可选 map -> world 静态 TF（--map-tf）
+#   [4] global_planner（发布 /global_path 与 /global_planner/raw_map；--no-global-planner 关闭）
+#   [5] 深度相机：Intel RealSense（默认）或 ZED（--zed / --zed-model zedx）
+#   [6] 相机静态 TF（可关）
+#   [7] 可选 map -> world 静态 TF（--map-tf）
 #
 # 本脚本**不启动任何 rl_nav_controller**。启动完成后会打印 path-aware SRU 的单独启动命令。
 #
@@ -26,6 +27,7 @@
 #   DRIVER_WS=~/bridge_ws           livox / zed / realsense 驱动工作空间（没有则退回 NAV_WS）
 #   STACK_WS=~/go2w_nav_ros2_ws     机载版 super_lio 工作空间（LIO_WS 可单独覆盖）
 #   MAP_DIR=~/localization/loc_map  传给 map_localization.py 的地图目录
+#   PCD_FILE=~/go2w_nav_ros2_ws/src/global_planner/map/trav_map.pcd   全局规划地图
 #   CAMERA_TF_XYZ="0.34 0 0.25"     相机安装位置（默认按相机类型给）
 #   SESSION=nav                     tmux 会话名
 #
@@ -73,6 +75,7 @@ LIO_RVIZ="${LIO_RVIZ:-false}"
 
 ENABLE_BRIDGE="${ENABLE_BRIDGE:-true}"
 ENABLE_LOCALIZATION="${ENABLE_LOCALIZATION:-true}"
+ENABLE_GLOBAL_PLANNER="${ENABLE_GLOBAL_PLANNER:-true}"
 ENABLE_CAMERA="${ENABLE_CAMERA:-true}"
 ENABLE_MAP_TF="${ENABLE_MAP_TF:-false}"
 
@@ -97,6 +100,7 @@ while [ $# -gt 0 ]; do
         --stop)            STOP=true ;;
         --no-bridge)       ENABLE_BRIDGE=false ;;
         --no-localization) ENABLE_LOCALIZATION=false ;;
+        --no-global-planner) ENABLE_GLOBAL_PLANNER=false ;;
         --no-camera)       ENABLE_CAMERA=false ;;
         --no-tf)           CAMERA_TF=false ;;
         --map-tf)          ENABLE_MAP_TF=true ;;
@@ -335,6 +339,15 @@ if is_true "$ENABLE_LOCALIZATION"; then
     is_true "$LIO_RVIZ" && lio_cmd+=" rviz:=true"
     lio_cmd+="; else ros2 launch super_lio relocation.py; fi"
     add_node "Super-LIO" "$(env_prefix "$LIO_WS") && $lio_cmd" 3
+fi
+
+if is_true "$ENABLE_GLOBAL_PLANNER"; then
+    # 发布 /global_path（path-aware 节点的输入）和 /global_planner/raw_map（test.rviz 里的地图点云）。
+    # 地图默认路径在 global_planner.launch.py 里是 ~/go2w_nav_ros2_ws/src/global_planner/map/trav_map.pcd；
+    # 换地图用 PCD_FILE 覆盖。
+    gp_cmd="ros2 launch global_planner global_planner.launch.py"
+    [ -n "${PCD_FILE:-}" ] && gp_cmd+=" pcd_file:=$(q "$PCD_FILE")"
+    add_node "global_planner" "$(env_prefix "$NAV_WS") && $gp_cmd" 2
 fi
 
 if is_true "$ENABLE_CAMERA"; then
