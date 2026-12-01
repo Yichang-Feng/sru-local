@@ -18,6 +18,7 @@ rl_nav_controller:
     odom_twist_frame: body
     depth_topic: /camera/depth/image_rect_raw
     map_frame: world
+    odom_frame: ""
     min_depth: 0.25
     max_depth: 10.0
     invalid_depth_value: 0.0

@@ -43,8 +43,8 @@ import rclpy
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry, Path
-from rclpy.duration import Duration
 from rclpy.node import Node
+from rclpy.time import Time
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, String
@@ -78,7 +78,6 @@ except ImportError:  # pragma: no cover - depends on the robot image
     HAS_TF2 = False
 
 ACTION_SCALE = np.array([1.5, 1.0, 1.0], dtype=np.float64)
-SUPPORTED_PATH_FRAMES = {"", "world", "map", "odom"}
 
 
 class NavState(str, Enum):
@@ -137,7 +136,10 @@ class PathAwareController(Node):
         self.motion_enable_topic = self.declare_parameter("motion_enable_topic", "/motion_enabled").value
         self.odom_topic = self.declare_parameter("odom_topic", "/lio/robo/odom").value
         self.depth_topic = self.declare_parameter("depth_topic", "/camera/depth/image_rect_raw").value
-        self.map_frame = self.declare_parameter("map_frame", "world").value
+        self.map_frame = str(self.declare_parameter("map_frame", "world").value).strip()
+        odom_frame_param = str(self.declare_parameter("odom_frame", "").value).strip()
+        self._odom_frame_locked = bool(odom_frame_param)
+        self.odom_frame = odom_frame_param or self.map_frame or "world"
         self.odom_twist_frame = str(self.declare_parameter("odom_twist_frame", "body").value).lower()
 
         self.policy_onnx = self.declare_parameter("policy_onnx", "").value
@@ -247,6 +249,12 @@ class PathAwareController(Node):
         )
 
         self._last_status_time = 0.0
+        if HAS_TF2:
+            # The global planner publishes /global_path in `map`, while /odom lives in `world`/
+            # `odom`; the path and goal must be expressed in the odom frame before they enter
+            # the observations. TransformListener spins its own node in a thread.
+            self._tf_buffer = tf2_ros.Buffer()
+            self._tf_listener = tf2_ros.TransformListener(self._tf_buffer, self)
         self.create_timer(0.1, self.health_timer)  # 10 Hz watchdog + braking + 1 Hz status
 
         self.get_logger().info(
@@ -320,6 +328,11 @@ class PathAwareController(Node):
         self.odom_time = time.monotonic()
         self.odom_ready = True
 
+        frame = msg.header.frame_id.strip()
+        if frame and not self._odom_frame_locked and frame != self.odom_frame:
+            self.odom_frame = frame
+            self.get_logger().info(f"[PathAware] odom frame: {frame}")
+
         if not self._start_navi_sent and self.auto_unlock_bridge:
             self.start_navi_pub.publish(Bool(data=True))
             self._start_navi_sent = True
@@ -329,11 +342,19 @@ class PathAwareController(Node):
             self.set_state(NavState.RUNNING, reason="odometry recovered")
 
     def goal_callback(self, msg: PoseStamped) -> None:
-        """Optional goal override; the path endpoint is the default segment goal."""
-        self.goal_override_w = np.array(
-            [msg.pose.position.x, msg.pose.position.y, msg.pose.position.z + self.goal_z_offset],
-            dtype=np.float64,
+        """Optional goal override; the path endpoint is the default segment goal.
+
+        The goal is transformed into the odom frame, so `/goal_3d` may arrive in `map`.
+        """
+        raw = np.array(
+            [[msg.pose.position.x, msg.pose.position.y, msg.pose.position.z]], dtype=np.float64
         )
+        try:
+            point = self._transform_points_to_odom(raw, msg.header.frame_id.strip())[0]
+        except RuntimeError as exc:
+            self.get_logger().error(f"[PathAware] {self.goal_topic} rejected: {exc}")
+            return
+        self.goal_override_w = point + np.array([0.0, 0.0, self.goal_z_offset], dtype=np.float64)
         if not self.path_builder.has_path:
             self.get_logger().warn(
                 f"[PathAware] {self.goal_topic} received but no global path is latched; "
@@ -354,7 +375,7 @@ class PathAwareController(Node):
             return
 
         try:
-            points = self._path_points_in_map(msg, msg.header.frame_id.strip())
+            points = self._path_points_in_odom(msg)
         except Exception as exc:  # keep the old path on a bad message
             self.get_logger().error(f"[PathAware] path rejected: {exc}")
             return
@@ -692,27 +713,51 @@ class PathAwareController(Node):
             if self.state != NavState.GOAL_REACHED:
                 self.publish_status()
 
-    def _path_points_in_map(self, msg: Path, frame: str) -> np.ndarray | None:
-        if frame in SUPPORTED_PATH_FRAMES or frame == self.map_frame:
-            return np.array(
-                [[p.pose.position.x, p.pose.position.y, p.pose.position.z] for p in msg.poses],
-                dtype=np.float64,
-            )
-        if not HAS_TF2:
-            raise RuntimeError(f"path frame '{frame}' != '{self.map_frame}' and tf2 is unavailable")
-        if self._tf_buffer is None:
-            import tf2_geometry_msgs  # noqa: F401  (registers PoseStamped support)
+    def _path_points_in_odom(self, msg: Path) -> np.ndarray:
+        raw = np.array(
+            [[p.pose.position.x, p.pose.position.y, p.pose.position.z] for p in msg.poses],
+            dtype=np.float64,
+        )
+        return self._transform_points_to_odom(raw, msg.header.frame_id.strip())
 
-            self._tf_buffer = tf2_ros.Buffer()
-            self._tf_listener = tf2_ros.TransformListener(self._tf_buffer, self)
-        time.sleep(0.05)
-        points = []
-        for pose in msg.poses:
-            transformed = self._tf_buffer.transform(pose, self.map_frame, timeout=Duration(seconds=0.1))
-            points.append(
-                [transformed.pose.position.x, transformed.pose.position.y, transformed.pose.position.z]
+    def _transform_points_to_odom(self, points: np.ndarray, source_frame: str) -> np.ndarray:
+        """Express world points in the odom frame the robot pose lives in.
+
+        The global planner plans in `map`; `/odom` is in `world` (Super-LIO). Treating the two
+        as interchangeable makes `distance_to_path` wrong by the map<->world offset (it showed
+        up as a ~3 m off-path verdict right after latching a path).
+        """
+        pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+        if not source_frame or source_frame == self.odom_frame:
+            return pts
+        if not HAS_TF2 or self._tf_buffer is None:
+            raise RuntimeError(
+                f"cannot transform '{source_frame}' -> '{self.odom_frame}': tf2 unavailable"
             )
-        return np.asarray(points, dtype=np.float64)
+
+        deadline = time.monotonic() + 0.5
+        last_error = None
+        transform = None
+        while time.monotonic() < deadline:
+            try:
+                transform = self._tf_buffer.lookup_transform(
+                    self.odom_frame, source_frame, Time()
+                )
+                break
+            except Exception as exc:  # tf2 raises several exception types
+                last_error = exc
+                time.sleep(0.02)
+        if transform is None:
+            raise RuntimeError(
+                f"TF '{self.odom_frame}' <- '{source_frame}' unavailable: {last_error}"
+            )
+
+        translation = transform.transform.translation
+        rotation = transform.transform.rotation
+        shift = np.array([translation.x, translation.y, translation.z], dtype=np.float64)
+        quat = np.array([rotation.w, rotation.x, rotation.y, rotation.z], dtype=np.float64)
+        self.get_logger().info(f"[PathAware] '{source_frame}' -> '{self.odom_frame}' via TF")
+        return _rotate(pts, quat) + shift
 
     def _prepare_depth(self, msg: Image) -> np.ndarray:
         """Depth image -> metres, clipped like the simulation -> 1x1x40x64 float32."""
