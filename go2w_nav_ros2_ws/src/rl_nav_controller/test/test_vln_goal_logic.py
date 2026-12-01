@@ -73,8 +73,6 @@ def make_node(yaw=math.pi / 2.0):
     node.base_goal_max_distance = 5.0
     node.base_goal_arrive_threshold = 0.10
     node.goal_arrive_mode = 'internal'
-    node.external_arrive_topic = '/vln/goal_reached'
-    node.external_goal_arrived = False
     node.arrive_goal_threshold = 0.45
     node.arrive_heading_threshold = 0.1745
     node.model = types.SimpleNamespace(has_heading=False)
@@ -265,47 +263,33 @@ def test_manual_pause_is_not_overridden_by_stream():
     assert node.state == NavState.RUNNING
 
 
-def test_external_arrival_finishes_active_base_goal():
-    """goal_arrive_mode=external: the upstream Bool ends the current VLN goal."""
+def test_external_mode_never_self_stops_base_goal():
+    """goal_arrive_mode=external: the upstream stops the chassis itself."""
     node = make_node()
     node.goal_arrive_mode = 'external'
     node._handle_base_frame_goal(pose_msg('base_link', 1.0, 0.0, 0.0))
 
-    finished = []
-    node._handle_single_goal_arrival = (
-        lambda arrive_threshold=None: finished.append(arrive_threshold))
-
-    node.external_arrive_callback(types.SimpleNamespace(data=True))
-    assert node.external_goal_arrived is True
-    assert finished == [pytest.approx(node.base_goal_arrive_threshold)]
-
-    # A repeated True must not finish the same goal twice.
-    node.external_arrive_callback(types.SimpleNamespace(data=True))
-    assert len(finished) == 1
-
-    # False re-arms the latch for the next arrival edge.
-    node.external_arrive_callback(types.SimpleNamespace(data=False))
-    assert node.external_goal_arrived is False
-    node.external_arrive_callback(types.SimpleNamespace(data=True))
-    assert len(finished) == 2
+    node.robot_pos_w = list(node.target_pos_w)
+    assert node._should_finish_single_goal() is False
 
 
-def test_external_arrival_ignored_without_active_base_goal():
+def test_internal_mode_stops_base_goal_at_target():
     node = make_node()
-    finished = []
-    node._handle_single_goal_arrival = (
-        lambda arrive_threshold=None: finished.append(arrive_threshold))
+    node._handle_base_frame_goal(pose_msg('base_link', 1.0, 0.0, 0.0))
 
-    node.external_arrive_callback(types.SimpleNamespace(data=True))
-    assert node.external_goal_arrived is True
-    assert finished == []
+    node.robot_pos_w = list(node.target_pos_w)
+    assert node._should_finish_single_goal() is True
 
 
-def test_new_base_goal_rearms_external_arrival():
+def test_external_mode_still_checks_world_goals():
+    """Only base-frame goals are handed to the upstream; absolute goals keep the check."""
     node = make_node()
     node.goal_arrive_mode = 'external'
-    node._handle_base_frame_goal(pose_msg('base_link', 1.0, 0.0, 0.0))
-    node.external_goal_arrived = True
+    node.goal_is_relative = False
+    node.target_pos_w = [2.0, 3.0, 0.3]
+    node.target_yaw_w = 0.0
 
-    node._handle_base_frame_goal(pose_msg('base_link', 2.0, 0.0, 0.0))
-    assert node.external_goal_arrived is False
+    assert node._should_finish_single_goal() is True
+
+    node.robot_pos_w = [5.0, 3.0, 0.3]
+    assert node._should_finish_single_goal() is False

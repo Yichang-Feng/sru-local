@@ -150,7 +150,7 @@ rotation    = identity
 | 主要目标输入 | `/goal_pose` | `/global_path` |
 | 目标坐标系 | 默认按 base 相对坐标处理 | 路径所在的世界或地图坐标 |
 | 任务控制 | 可通过 `/mission/control` 暂停、恢复 | `/global_path` 与 `/mission/control` 联合使用 |
-| 到点判定 | 相对点默认 0.10 m（`goal_arrive_mode=external` 时由 VLN 判定） | 路径段默认 0.45 m |
+| 到点判定 | 相对点默认 0.10 m（`goal_arrive_mode=external` 时不做本节点判定） | 路径段默认 0.45 m |
 | 全局规划依赖 | 不依赖全局规划器 | 依赖全局规划器持续提供路径 |
 | 楼梯门控 | 不启用全局路径分段模式 | 默认启用上下楼梯门控 |
 | 主要用途 | VLN 单点跟随、局部功能测试 | 全栈任务中的长距离路径跟踪 |
@@ -174,13 +174,11 @@ ros2 launch rl_nav_controller sru_local.launch.py
 
 - `goal_frame_mode=base`，所有 `/goal_pose` 均按当前机器人 base 系下的相对点处理。
 - 默认 `goal_arrive_mode=internal`：相对目标进入 0.10 m 半径后刹停并上报到达。
-- 上层 VLN 自行判断到点时改为 `goal_arrive_mode=external`，本节点不再做位置到点判断，改由上层在 `external_arrive_topic`（默认 `/vln/goal_reached`，`std_msgs/msg/Bool`）发布 `true` 结束当前任务（`false` 或新目标点会重新武装该信号）。两种启动方式均支持：
+- 上层 VLN 自行判断到点时改为 `goal_arrive_mode=external`：本节点不再做位置到点判断，持续跟随最新发布的相对点，不自行刹停或上报 `goal_reached`；上层判定到点后直接对底盘发 `/motion_enabled=false` 停止。两种启动方式均支持：
 
   ```bash
   ros2 launch rl_nav_controller sru_local.launch.py goal_arrive_mode:=external
-  ros2 launch rl_nav_controller sru_local.launch.py goal_arrive_mode:=external external_arrive_topic:=/vln/arrived
   ./sru_ws/start_local_sru.sh --external-arrive
-  ./sru_ws/start_local_sru.sh --external-arrive --external-arrive-topic /vln/arrived
   ```
 
 - RealSense D435i 为默认相机，默认不启动 RViz。
@@ -286,7 +284,6 @@ Task Manager 必须等待至少两条连续的定位 `succeed`，并在任务执
 | `/wirelesscontroller` | `unitree_go/msg/WirelessController` | Unitree DDS → Bridge | Unitree 实际频率 | START 使能、B 停车 |
 | `/api/sport/request` | `unitree_api/msg/Request` | Bridge → Unitree | 由 `/cmd_vel` 驱动 | Move API `1008`；StopMove API `1003` |
 | `/estop` | `std_msgs/msg/Bool` | 安全监控/Frontend → Task Manager | reliable, volatile, depth 10 | `true` 时拒绝新任务；不直接等价于物理急停 |
-| `/vln/goal_reached` | `std_msgs/msg/Bool` | 上层 VLN → SRU（仅 `goal_arrive_mode=external`） | 事件驱动；话题可由 `external_arrive_topic` 覆盖 | `true` 结束当前相对目标并上报 `goal_reached`；`false` 重新武装 |
 
 SRU 还会发布 `/walle_nav/robot_base_vel` 和 `/goal_pose` 回显；这些是调试/兼容接口，不能作为任务终止或实际底盘速度的唯一依据。
 
@@ -350,7 +347,7 @@ Task Manager 当前接受以下最小 JSON schema：
 | SRU 终止朝向容差 | 0.26 rad（约 15°） | 连续两帧稳定后完成 |
 | SRU 终止朝向超时 | 5.0 s | 超时后结束朝向对齐流程 |
 | SRU VLN 目标流看门狗 | 默认关闭 | 设为正值后，无新 base 目标超过该时间即刹停 |
-| SRU VLN 到点判定 | 默认 internal | `goal_arrive_mode=external` 时改由上层在 `external_arrive_topic` 发布 `std_msgs/Bool` |
+| SRU VLN 到点判定 | 默认 internal | `goal_arrive_mode=external` 时不做本节点到点判断，由上层通过 `/motion_enabled` 停止底盘 |
 | Global Planner 搜索超时 | 3.0 s | 单请求超时；不是严格端到端硬实时上限 |
 | Global Planner 状态 | 事件式 | 无心跳；订阅端不得依靠固定周期判断在线 |
 | MapLoc 输入断流门槛 | 2.0 s | 停止发布 `succeed`，监控转为错误，禁止继续运动 |

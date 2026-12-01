@@ -158,10 +158,10 @@ previous one. An optional stale-stream watchdog (`goal_stream_timeout`, default
 
 When the upstream VLN performs the arrival check itself, start with
 `goal_arrive_mode:=external`: the controller then skips its own
-`base_goal_arrive_threshold` check and finishes the current base-frame goal when
-the upstream publishes `true` on `external_arrive_topic` (default
-`/vln/goal_reached`, `std_msgs/msg/Bool`). Both the launch file and the
-standalone script expose the option:
+`base_goal_arrive_threshold` check and never declares arrival for base-frame
+goals. It keeps following the latest published point; the upstream stops the
+chassis through `/motion_enabled=false` when it decides the goal is reached.
+Both the launch file and the standalone script expose the option:
 
 ```bash
 ros2 launch rl_nav_controller sru_local.launch.py goal_arrive_mode:=external

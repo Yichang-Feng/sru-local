@@ -4,10 +4,9 @@ rl_nav_controller:
   ros__parameters:
     goal_frame_mode: base
     base_goal_arrive_threshold: 0.10
-    # internal: 本节点按 base_goal_arrive_threshold 判断到点
-    # external: 由上层 VLN 判断，并在 external_arrive_topic 发布 std_msgs/Bool
+    # internal: 本节点按 base_goal_arrive_threshold 判断到点并刹停
+    # external: 不做本节点到点判断，由上层判定后通过 /motion_enabled 停止底盘
     goal_arrive_mode: internal
-    external_arrive_topic: /vln/goal_reached
     goal_stream_timeout: 0.0
     depth_topic: /camera/depth/image_rect_raw
     min_depth: 0.15
