@@ -411,6 +411,12 @@ class NavigationPolicyNode(Node):
         self.declare_parameter('goal_stream_timeout', 0.0)  # 0 disables the stale-goal watchdog
         self.declare_parameter('base_goal_max_distance', 5.0)  # clamp for relative goals (m), 0 disables
         self.declare_parameter('base_goal_arrive_threshold', 0.10)  # arrival radius for VLN points (m)
+        # Arrival decision for base-frame (VLN) goals:
+        #   internal = stop once the robot is within base_goal_arrive_threshold
+        #   external = the upstream (VLN) decides arrival and publishes it as a
+        #              std_msgs/Bool on external_arrive_topic
+        self.declare_parameter('goal_arrive_mode', 'internal')  # internal | external
+        self.declare_parameter('external_arrive_topic', '/vln/goal_reached')
 
         # Terminal heading alignment parameters
         self.declare_parameter('enable_terminal_heading_align', getattr(constants, 'DEFAULT_ENABLE_TERMINAL_HEADING_ALIGN', True))
@@ -459,10 +465,19 @@ class NavigationPolicyNode(Node):
         self.goal_stream_timeout = float(self.get_parameter('goal_stream_timeout').value)
         self.base_goal_max_distance = float(self.get_parameter('base_goal_max_distance').value)
         self.base_goal_arrive_threshold = float(self.get_parameter('base_goal_arrive_threshold').value)
+        self.goal_arrive_mode = str(self.get_parameter('goal_arrive_mode').value).strip().lower()
+        if self.goal_arrive_mode not in ('internal', 'external'):
+            self.get_logger().warn(
+                f"Unknown goal_arrive_mode '{self.goal_arrive_mode}', falling back to 'internal'.")
+            self.goal_arrive_mode = 'internal'
+        self.external_arrive_topic = str(self.get_parameter('external_arrive_topic').value).strip()
+        self.external_goal_arrived = False
         self.get_logger().info(
             f'Goal input: /goal_pose | frame_mode={self.goal_frame_mode} | '
             f'base_frames={sorted(self.base_frame_ids)} | '
             f'base_arrive={self.base_goal_arrive_threshold:.2f}m | '
+            f'arrive_mode={self.goal_arrive_mode}'
+            + (f' ({self.external_arrive_topic})' if self.goal_arrive_mode == 'external' else '') + ' | '
             f'stream_timeout={self.goal_stream_timeout:.2f}s | '
             f'max_base_goal_dist={self.base_goal_max_distance:.2f}m'
         )
@@ -571,6 +586,14 @@ class NavigationPolicyNode(Node):
         self.motion_enable_subscriber = self.create_subscription(
             Bool, self.motion_enable_topic, self.motion_enable_callback, motion_enable_sub_qos
         )
+        # External arrival signal (goal_arrive_mode=external): the upstream VLN
+        # owns the arrival decision for base-frame goals.
+        if self.goal_arrive_mode == 'external':
+            self.external_arrive_subscriber = self.create_subscription(
+                Bool, self.external_arrive_topic, self.external_arrive_callback, 10
+            )
+        else:
+            self.external_arrive_subscriber = None
 
         # Utilities
         self.bridge = CvBridge()
@@ -1068,6 +1091,7 @@ class NavigationPolicyNode(Node):
             self.last_action = self._reset_last_action()
             self.goal_is_relative = False
             self.last_goal_rx_time = None
+            self.external_goal_arrived = False
             self.is_aligning_heading = False
             self.heading_align_frame_id = None
             self.goal_has_heading = False
@@ -1399,6 +1423,7 @@ class NavigationPolicyNode(Node):
         # A global path supersedes any VLN base-frame goal stream.
         self.goal_is_relative = False
         self.last_goal_rx_time = None
+        self.external_goal_arrived = False
 
         # Reject path if in fatal unrecovered sensor error (e.g. camera lost)
         if self.report_failure and self.state == NavState.ERROR and (self.last_depth_time is None or time.time() - self.last_depth_time > self.camera_timeout):
@@ -1773,20 +1798,29 @@ class NavigationPolicyNode(Node):
             return
         else:
             # Single goal tracking mode (e.g. from /goal_pose)
-            # VLN base-frame goals use a tighter arrival radius (default 10 cm);
-            # world-frame goals keep the historical threshold.
-            arrive_threshold = (
-                self.base_goal_arrive_threshold if self.goal_is_relative
-                else self.arrive_goal_threshold
-            )
-            is_arrived = self._check_goal_reached(
-                self.target_pos_w, self.robot_pos_w, self.target_yaw_w, self.robot_orientation_w,
-                arrive_threshold=arrive_threshold,
-                require_heading=False
-            )
-            if is_arrived:
-                self._handle_single_goal_arrival(arrive_threshold=arrive_threshold)
-                return
+            if self.goal_is_relative and self.goal_arrive_mode == 'external':
+                # Arrival is decided by the upstream (VLN) and published as a
+                # Bool on external_arrive_topic; never stop on the internal
+                # base_goal_arrive_threshold radius.
+                if self.external_goal_arrived:
+                    self._handle_single_goal_arrival(
+                        arrive_threshold=self.base_goal_arrive_threshold)
+                    return
+            else:
+                # VLN base-frame goals use a tighter arrival radius (default 10 cm);
+                # world-frame goals keep the historical threshold.
+                arrive_threshold = (
+                    self.base_goal_arrive_threshold if self.goal_is_relative
+                    else self.arrive_goal_threshold
+                )
+                is_arrived = self._check_goal_reached(
+                    self.target_pos_w, self.robot_pos_w, self.target_yaw_w, self.robot_orientation_w,
+                    arrive_threshold=arrive_threshold,
+                    require_heading=False
+                )
+                if is_arrived:
+                    self._handle_single_goal_arrival(arrive_threshold=arrive_threshold)
+                    return
 
         # 3) Joystick timeout logic
         if self.joy_active and (self.robot_odom_time - self.joy_time > self.system_delay):
@@ -2347,6 +2381,8 @@ class NavigationPolicyNode(Node):
 
         self.goal_is_relative = True
         self.last_goal_rx_time = time.time()
+        # A new point re-arms the external arrival latch.
+        self.external_goal_arrived = False
 
         self.path_tracker.clear()
         self.blocked_detector.reset(self.robot_odom_time, progress_s=0.0)
@@ -2381,6 +2417,35 @@ class NavigationPolicyNode(Node):
             '\033[0m',
             throttle_duration_sec=0.5
         )
+
+    def external_arrive_callback(self, msg: Bool):
+        """Finish the active base-frame goal on the upstream arrival signal.
+
+        Only used with ``goal_arrive_mode=external``. The upstream (VLN) owns
+        the arrival decision and publishes it here, so the internal
+        ``base_goal_arrive_threshold`` distance check is bypassed for
+        base-frame goals. ``false`` re-arms the latch for the next goal.
+        """
+        arrived = bool(msg.data)
+        if not arrived:
+            if self.external_goal_arrived:
+                self.external_goal_arrived = False
+                self.get_logger().info(
+                    f'[VLN] {self.external_arrive_topic}=false: external arrival cleared.')
+            return
+        if self.external_goal_arrived:
+            return
+        self.external_goal_arrived = True
+        self.get_logger().info(
+            '\033[96m' +
+            f'[VLN] External arrival signal on {self.external_arrive_topic}: '
+            'upstream reports the goal is reached.' +
+            '\033[0m'
+        )
+        if (self.state == NavState.RUNNING and self.goal_is_relative
+                and self.target_pos_w is not None and not self.is_aligning_heading):
+            self._handle_single_goal_arrival(
+                arrive_threshold=self.base_goal_arrive_threshold)
 
     def target_position_callback(self, msg: PoseStamped):
         """Process incoming goal pose messages.
@@ -2451,6 +2516,7 @@ class NavigationPolicyNode(Node):
         # Absolute goal: leave VLN streaming mode.
         self.goal_is_relative = False
         self.last_goal_rx_time = None
+        self.external_goal_arrived = False
         self.target_pos_w = goal_pos
         self.last_target_pos = list(goal_pos)
         self.target_yaw_w = target_yaw

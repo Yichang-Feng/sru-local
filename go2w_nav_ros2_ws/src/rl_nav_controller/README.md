@@ -156,6 +156,18 @@ navigation. There is no deduplication, so VLN may refine a point near the
 previous one. An optional stale-stream watchdog (`goal_stream_timeout`, default
 0 = off) can brake the robot if the upstream stops publishing unexpectedly.
 
+When the upstream VLN performs the arrival check itself, start with
+`goal_arrive_mode:=external`: the controller then skips its own
+`base_goal_arrive_threshold` check and finishes the current base-frame goal when
+the upstream publishes `true` on `external_arrive_topic` (default
+`/vln/goal_reached`, `std_msgs/msg/Bool`). Both the launch file and the
+standalone script expose the option:
+
+```bash
+ros2 launch rl_nav_controller sru_local.launch.py goal_arrive_mode:=external
+./sru_ws/start_local_sru.sh --external-arrive   # run from the repository root
+```
+
 ```bash
 ros2 topic pub /goal_pose geometry_msgs/PoseStamped "{
   header: {frame_id: 'base_link'},
@@ -163,8 +175,9 @@ ros2 topic pub /goal_pose geometry_msgs/PoseStamped "{
 }" --rate 5
 ```
 
-Start the standalone SRU system with `./scripts/start_local_sru.sh --vln` (forces
-base-frame mode and disables RViz). Full interface and tuning guide:
+Start the standalone SRU system from the repository root with
+`./sru_ws/start_local_sru.sh --vln` (forces base-frame mode and disables RViz).
+Full interface and tuning guide:
 [VLN_BASE_FRAME_GOALS.md](../../../../docs/VLN_BASE_FRAME_GOALS.md).
 
 ## System Architecture

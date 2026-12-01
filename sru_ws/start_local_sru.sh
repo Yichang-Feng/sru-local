@@ -5,7 +5,7 @@
 # 说明：用于不依赖全局路径规划、单独启动并测试机载 SRU 局部强化学习避障导航。
 #       支持 RViz 2D Nav Goal 发送单点目标直接避障推进。
 #       手柄按键统一对齐全局模式：[A] 启动/恢复运动，[B] 暂停刹停。
-#       到点判定距离与全局对齐为 0.20m。
+#       到点判定默认由本节点完成（VLN 相对点默认 0.10m）；--external-arrive 时改由上层 VLN 发布到点信号。
 #
 # 适用硬件：高层核心机 Jetson Orin DevKit (192.168.123.111, 用户: agile)
 # 适用环境：Ubuntu 22.04 / ROS 2 Humble (通过 NoMachine 远程桌面或本地终端运行)
@@ -23,6 +23,8 @@
 #   ./start_local_sru.sh --goal-mode auto --rviz   # 恢复旧行为：按 frame_id 判别目标帧 + RViz 下点
 #   ./start_local_sru.sh --goal-timeout 1.5        # 开启"无新点刹停"看门狗（默认关闭）
 #   ./start_local_sru.sh --goal-arrive 0.15        # 指定 VLN 相对点的位置到点半径 (默认 10cm)
+#   ./start_local_sru.sh --external-arrive         # 不做本节点位置到点判断，改由上层 VLN 在 /vln/goal_reached 发布 std_msgs/Bool 决定到点
+#   ./start_local_sru.sh --external-arrive --external-arrive-topic /vln/arrived   # 指定上层到点信号话题
 #   ./start_local_sru.sh --policy-path /path/to/model.onnx  # 指定自定义策略模型（默认用仓库自带 deployment_policies/nav_policy.onnx）
 #
 # 退出机制：按 Ctrl+C 自动安全关闭并终止所有后台进程，或在另一终端执行 ./stop_local_sru.sh
@@ -50,6 +52,11 @@ FORWARD_ARGS=()
 GOAL_FRAME_MODE="base"
 GOAL_STREAM_TIMEOUT="0.0"     # 0 = 关闭“无新点刹停”看门狗，按位置到点
 BASE_GOAL_ARRIVE="0.10"       # VLN 相对点按位置到点的半径 (m)
+# 到点判定:
+#   internal = 本节点按 BASE_GOAL_ARRIVE 判断到点 (默认)
+#   external = 由上层 (VLN) 判断，并在 EXTERNAL_ARRIVE_TOPIC 发布 std_msgs/Bool
+GOAL_ARRIVE_MODE="internal"
+EXTERNAL_ARRIVE_TOPIC="/vln/goal_reached"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -91,6 +98,19 @@ while [[ $# -gt 0 ]]; do
             BASE_GOAL_ARRIVE="$2"
             shift 2
             ;;
+        --external-arrive|--vln-arrive)
+            # 到点由上层 VLN 判定，本节点不再做位置到点判断
+            GOAL_ARRIVE_MODE="external"
+            shift
+            ;;
+        --arrive-mode)
+            GOAL_ARRIVE_MODE="$2"
+            shift 2
+            ;;
+        --external-arrive-topic)
+            EXTERNAL_ARRIVE_TOPIC="$2"
+            shift 2
+            ;;
         *)
             FORWARD_ARGS+=("$1")
             shift
@@ -105,7 +125,7 @@ echo -e "${CYAN}   控制对齐: ${GREEN}按 [B] 停止刹停，按 [A] 启动/�
 echo -e "${CYAN}   目标模式: ${GREEN}${GOAL_FRAME_MODE}${CYAN} (base=VLN 相对点，按位置 ${BASE_GOAL_ARRIVE}m 到点) ${NC}"
 echo -e "${CYAN}   无新点看门狗: ${GREEN}${GOAL_STREAM_TIMEOUT}s${CYAN} (0=关闭)${NC}"
 echo -e "${CYAN}   RViz 可视化: ${GREEN}${ENABLE_RVIZ}${CYAN} (--vln 模式默认关闭)${NC}"
-echo -e "${CYAN}   到点阈值: ${GREEN}0.20m (与全局导航统一；VLN 相对点由发点流决定到点)${CYAN}  ${NC}"
+echo -e "${CYAN}   到点判定: ${GREEN}${GOAL_ARRIVE_MODE}${CYAN} (internal=本节点按位置 ${BASE_GOAL_ARRIVE}m 到点; external=上层 VLN 在 ${EXTERNAL_ARRIVE_TOPIC} 发布是否到点)${NC}"
 echo -e "${CYAN}================================================================${NC}"
 
 # 1. 加载 ROS 2 及机载工程环境
@@ -598,6 +618,8 @@ if [ -n "$SRC_SCRIPT" ]; then
       -p goal_frame_mode:=${GOAL_FRAME_MODE} \
       -p goal_stream_timeout:=${GOAL_STREAM_TIMEOUT} \
       -p base_goal_arrive_threshold:=${BASE_GOAL_ARRIVE} \
+      -p goal_arrive_mode:=${GOAL_ARRIVE_MODE} \
+      -p external_arrive_topic:=${EXTERNAL_ARRIVE_TOPIC} \
       -r /dlio/odom_node/odom:=/lio/robo/odom \
       -r /path_manager/path_manager_ros/nav_vel:=/cmd_vel
     RET_CODE=$?
@@ -612,6 +634,8 @@ else
       -p goal_frame_mode:=${GOAL_FRAME_MODE} \
       -p goal_stream_timeout:=${GOAL_STREAM_TIMEOUT} \
       -p base_goal_arrive_threshold:=${BASE_GOAL_ARRIVE} \
+      -p goal_arrive_mode:=${GOAL_ARRIVE_MODE} \
+      -p external_arrive_topic:=${EXTERNAL_ARRIVE_TOPIC} \
       -r /dlio/odom_node/odom:=/lio/robo/odom \
       -r /path_manager/path_manager_ros/nav_vel:=/cmd_vel
     RET_CODE=$?

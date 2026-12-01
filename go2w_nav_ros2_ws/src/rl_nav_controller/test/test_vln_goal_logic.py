@@ -72,6 +72,9 @@ def make_node(yaw=math.pi / 2.0):
     node.goal_stream_timeout = 0.0
     node.base_goal_max_distance = 5.0
     node.base_goal_arrive_threshold = 0.10
+    node.goal_arrive_mode = 'internal'
+    node.external_arrive_topic = '/vln/goal_reached'
+    node.external_goal_arrived = False
     node.arrive_goal_threshold = 0.45
     node.arrive_heading_threshold = 0.1745
     node.model = types.SimpleNamespace(has_heading=False)
@@ -260,3 +263,49 @@ def test_manual_pause_is_not_overridden_by_stream():
     node.user_pause_latched = False
     node._handle_base_frame_goal(pose_msg('base_link', 1.0, 0.0, 0.0))
     assert node.state == NavState.RUNNING
+
+
+def test_external_arrival_finishes_active_base_goal():
+    """goal_arrive_mode=external: the upstream Bool ends the current VLN goal."""
+    node = make_node()
+    node.goal_arrive_mode = 'external'
+    node._handle_base_frame_goal(pose_msg('base_link', 1.0, 0.0, 0.0))
+
+    finished = []
+    node._handle_single_goal_arrival = (
+        lambda arrive_threshold=None: finished.append(arrive_threshold))
+
+    node.external_arrive_callback(types.SimpleNamespace(data=True))
+    assert node.external_goal_arrived is True
+    assert finished == [pytest.approx(node.base_goal_arrive_threshold)]
+
+    # A repeated True must not finish the same goal twice.
+    node.external_arrive_callback(types.SimpleNamespace(data=True))
+    assert len(finished) == 1
+
+    # False re-arms the latch for the next arrival edge.
+    node.external_arrive_callback(types.SimpleNamespace(data=False))
+    assert node.external_goal_arrived is False
+    node.external_arrive_callback(types.SimpleNamespace(data=True))
+    assert len(finished) == 2
+
+
+def test_external_arrival_ignored_without_active_base_goal():
+    node = make_node()
+    finished = []
+    node._handle_single_goal_arrival = (
+        lambda arrive_threshold=None: finished.append(arrive_threshold))
+
+    node.external_arrive_callback(types.SimpleNamespace(data=True))
+    assert node.external_goal_arrived is True
+    assert finished == []
+
+
+def test_new_base_goal_rearms_external_arrival():
+    node = make_node()
+    node.goal_arrive_mode = 'external'
+    node._handle_base_frame_goal(pose_msg('base_link', 1.0, 0.0, 0.0))
+    node.external_goal_arrived = True
+
+    node._handle_base_frame_goal(pose_msg('base_link', 2.0, 0.0, 0.0))
+    assert node.external_goal_arrived is False

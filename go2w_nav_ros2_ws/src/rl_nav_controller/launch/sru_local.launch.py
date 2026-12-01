@@ -9,9 +9,12 @@
 
     ros2 launch rl_nav_controller sru_local.launch.py
     ros2 launch rl_nav_controller sru_local.launch.py goal_frame_mode:=base base_goal_arrive_threshold:=0.15
+    ros2 launch rl_nav_controller sru_local.launch.py goal_arrive_mode:=external external_arrive_topic:=/vln/goal_reached
 
 默认参数即标准 VLN 部署值：/goal_pose 一律按相对 base 的点处理、10 cm 位置到点、
 RealSense D435i 深度话题、启动时只置 /startNavi（不自动打开 /motion_enabled）。
+goal_arrive_mode:=external 时本节点不再自行做位置到点判断，改由上层 VLN 在
+external_arrive_topic 上发布 std_msgs/Bool 决定到点。
 """
 
 from launch import LaunchDescription
@@ -36,6 +39,14 @@ def generate_launch_description():
         'base_goal_arrive_threshold',
         default_value='0.10',
         description='VLN 相对点的位置到点半径 (m)')
+    goal_arrive_mode_arg = DeclareLaunchArgument(
+        'goal_arrive_mode',
+        default_value='internal',
+        description="到点判定: internal=本节点按 base_goal_arrive_threshold 判定; external=由上层 (VLN) 判定并在 external_arrive_topic 发布 std_msgs/Bool")
+    external_arrive_topic_arg = DeclareLaunchArgument(
+        'external_arrive_topic',
+        default_value='/vln/goal_reached',
+        description='goal_arrive_mode=external 时的到点信号话题 (std_msgs/msg/Bool)')
 
     # ------------------------------------------------------------------
     # 感知 / 里程计参数
@@ -80,6 +91,8 @@ def generate_launch_description():
             'goal_frame_mode': LaunchConfiguration('goal_frame_mode'),
             'goal_stream_timeout': PythonExpression(["float('", LaunchConfiguration('goal_stream_timeout'), "')"]),
             'base_goal_arrive_threshold': PythonExpression(["float('", LaunchConfiguration('base_goal_arrive_threshold'), "')"]),
+            'goal_arrive_mode': LaunchConfiguration('goal_arrive_mode'),
+            'external_arrive_topic': LaunchConfiguration('external_arrive_topic'),
             # 感知 / 里程计
             'depth_topic': LaunchConfiguration('depth_topic'),
             'min_depth': PythonExpression(["float('", LaunchConfiguration('min_depth'), "')"]),
@@ -100,6 +113,8 @@ def generate_launch_description():
         goal_frame_mode_arg,
         goal_stream_timeout_arg,
         base_goal_arrive_threshold_arg,
+        goal_arrive_mode_arg,
+        external_arrive_topic_arg,
         depth_topic_arg,
         min_depth_arg,
         max_depth_arg,
