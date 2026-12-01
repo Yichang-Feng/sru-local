@@ -22,8 +22,8 @@
 #   NO_ATTACH=true ./start_nav.sh      # 只建会话不 attach
 #
 # 环境变量覆盖（示例）：
-#   NAV_WS=~/agile_nav_ws           桥 + super_lio 所在工作空间
-#   DRIVER_WS=~/bridge_ws           livox / zed / realsense 驱动工作空间
+#   NAV_WS=~/go2w_nav_ros2_ws       桥 + Super-LIO 所在工作空间（没有则退回 ~/agile_nav_ws）
+#   DRIVER_WS=~/bridge_ws           livox / zed / realsense 驱动工作空间（没有则退回 NAV_WS）
 #   STACK_WS=~/go2w_nav_ros2_ws     机载版 super_lio 工作空间（LIO_WS 可单独覆盖）
 #   MAP_DIR=~/localization/loc_map  传给 map_localization.py 的地图目录
 #   CAMERA_TF_XYZ="0.34 0 0.25"     相机安装位置（默认按相机类型给）
@@ -37,12 +37,36 @@ set -euo pipefail
 SESSION="${SESSION:-nav}"
 ROS_SETUP="${ROS_SETUP:-/opt/ros/humble/setup.bash}"
 
-NAV_WS="${NAV_WS:-$HOME/agile_nav_ws}"
-DRIVER_WS="${DRIVER_WS:-$HOME/bridge_ws}"
-STACK_WS="${STACK_WS:-$HOME/go2w_nav_ros2_ws}"
+# 工作空间自动选择：优先机器狗实际的 ~/go2w_nav_ros2_ws（完整 meta 工作空间，含
+# go2w_bridge / Super-LIO-ros2 / global_planner / task_manager 等），没有时才退回 ~/agile_nav_ws。
+# 显式给环境变量时一律以显式值为准。
+_pick_ws() {
+    local explicit="${1:-}"
+    shift
+    if [ -n "$explicit" ]; then
+        printf '%s\n' "$explicit"
+        return 0
+    fi
+    local ws
+    for ws in "$@"; do
+        if [ -f "$ws/install/setup.bash" ]; then
+            printf '%s\n' "$ws"
+            return 0
+        fi
+    done
+    if [ $# -gt 0 ]; then
+        printf '%s\n' "$1"
+    fi
+    return 0
+}
+
+NAV_WS="$(_pick_ws "${NAV_WS:-}" "$HOME/go2w_nav_ros2_ws" "$HOME/agile_nav_ws")"
+STACK_WS="$(_pick_ws "${STACK_WS:-}" "$HOME/go2w_nav_ros2_ws" "$HOME/agile_nav_ws")"
+# 驱动（livox / zed / realsense）常在 bridge_ws；没有就退回主工作空间（apt 驱动无需 source）。
+DRIVER_WS="$(_pick_ws "${DRIVER_WS:-}" "$HOME/bridge_ws" "$NAV_WS")"
 UNITREE_SETUP="${UNITREE_SETUP:-$HOME/unitree_ros2/setup.sh}"
 
-LIO_WS="${LIO_WS:-$STACK_WS}"
+LIO_WS="$(_pick_ws "${LIO_WS:-}" "$STACK_WS" "$HOME/go2w_nav_ros2_ws" "$HOME/agile_nav_ws")"
 LIO_LAUNCH="${LIO_LAUNCH:-map_localization.py}"
 MAP_DIR="${MAP_DIR:-}"
 LIO_RVIZ="${LIO_RVIZ:-false}"
@@ -137,6 +161,20 @@ attach_session() {
     else
         exec tmux switch-client -t "$SESSION"
     fi
+}
+
+# path-aware SRU 的单独启动提示：优先仓库里的 setup_sru.bash，其次已编译的主工作空间。
+print_sru_hint() {
+    echo "path-aware SRU 请另开终端单独启动："
+    if [ -n "$REPO_ROOT" ] && [ -f "$REPO_ROOT/sru_ws/setup_sru.bash" ]; then
+        echo "  source $REPO_ROOT/sru_ws/setup_sru.bash"
+    elif [ -f "$NAV_WS/install/setup.bash" ]; then
+        echo "  source $NAV_WS/install/setup.bash"
+    else
+        echo "  source <已编译 rl_nav_controller 的工作空间>/install/setup.bash"
+    fi
+    echo "  ros2 launch rl_nav_controller path_aware.launch.py depth_topic:=$DEPTH_TOPIC"
+    echo "  深度话题：$DEPTH_TOPIC    里程计：/lio/robo/odom"
 }
 
 # ============================ --stop ============================
@@ -341,9 +379,7 @@ if $DRY_RUN; then
         printf '[%d/%d] %-14s %s\n' "$((i + 1))" "${#NAMES[@]}" "${NAMES[$i]}" "${CMDS[$i]}"
     done
     echo
-    echo "path-aware SRU 单独启动："
-    echo "  source ${REPO_ROOT:-<repo>}/sru_ws/setup_sru.bash"
-    echo "  ros2 launch rl_nav_controller path_aware.launch.py depth_topic:=$DEPTH_TOPIC"
+    print_sru_hint
     exit 0
 fi
 
@@ -393,14 +429,7 @@ echo "已启动前置节点（不含 SRU）：$SESSION"
 echo "  查看：tmux attach -t $SESSION"
 echo "  停止：$0 --stop    （或同目录 ./stop_nav.sh；--with-sru 连 SRU 一起停）"
 echo
-echo "path-aware SRU 请另开终端单独启动："
-if [ -n "$REPO_ROOT" ] && [ -f "$REPO_ROOT/sru_ws/setup_sru.bash" ]; then
-    echo "  source $REPO_ROOT/sru_ws/setup_sru.bash"
-else
-    echo "  source <你的 sru-local 仓库>/sru_ws/setup_sru.bash"
-fi
-echo "  ros2 launch rl_nav_controller path_aware.launch.py depth_topic:=$DEPTH_TOPIC"
-echo "  深度话题：$DEPTH_TOPIC    里程计：/lio/robo/odom"
+print_sru_hint
 echo "========================================"
 
 attach_session
