@@ -45,7 +45,7 @@ from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry, Path
 from rclpy.duration import Duration
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, String
 
@@ -209,6 +209,8 @@ class PathAwareController(Node):
         self.depth_image = None
         self.last_depth_time = None
         self.last_control_time = 0.0
+        self._first_depth_logged = False
+        self._first_cmd_logged = False
 
         self.raw_path_w = None  # planner points in world, terrain-surface z
         self.segment_goal_w = None
@@ -238,7 +240,7 @@ class PathAwareController(Node):
         self.create_subscription(Path, self.path_topic, self.global_path_callback, 10)
         self.create_subscription(PoseStamped, self.goal_topic, self.goal_callback, 10)
         self.create_subscription(Odometry, self.odom_topic, self.odom_callback, 10)
-        self.create_subscription(Image, self.depth_topic, self.depth_callback, 10)
+        self.create_subscription(Image, self.depth_topic, self.depth_callback, qos_profile_sensor_data)
         self.create_subscription(String, self.stop_topic, self.mission_control_callback, 10)
         self.create_subscription(
             Bool, self.motion_enable_topic, self.motion_enable_callback, _motion_enable_qos()
@@ -455,6 +457,12 @@ class PathAwareController(Node):
         except Exception as exc:
             self.get_logger().error(f"[PathAware] depth conversion failed: {exc}")
             return
+        if not self._first_depth_logged:
+            self.get_logger().info(
+                f"[PathAware] first depth frame on {self.depth_topic}: "
+                f"encoding={getattr(msg, 'encoding', '?')}, {msg.height}x{msg.width}"
+            )
+            self._first_depth_logged = True
 
         now = time.monotonic()
         if now - self.last_control_time < 1.0 / self.control_frequency:
@@ -529,6 +537,12 @@ class PathAwareController(Node):
         alpha = np.array([self.alpha_vx, self.alpha_vy, self.alpha_wz], dtype=np.float64)
         self.prev_cmd = alpha * self.prev_cmd + (1.0 - alpha) * cmd
         self._publish_cmd(self.prev_cmd)
+        if not self._first_cmd_logged:
+            self.get_logger().info(
+                f"[PathAware] first cmd_vel: vx={self.prev_cmd[0]:.3f} "
+                f"vy={self.prev_cmd[1]:.3f} wz={self.prev_cmd[2]:.3f}"
+            )
+            self._first_cmd_logged = True
 
     def _check_watchdogs(self, now: float, step, speed: float) -> bool:
         """Return False when the tick must not drive the robot."""
@@ -644,6 +658,20 @@ class PathAwareController(Node):
             odom_stale = self.odom_time is None or now - self.odom_time > self.odom_timeout
             if depth_stale or odom_stale:
                 self.brake()
+            if depth_stale:
+                elapsed = (now - self.last_depth_time) if self.last_depth_time is not None else -1.0
+                self.get_logger().warning(
+                    f"[PathAware] no depth frames on '{self.depth_topic}' "
+                    f"(last frame {elapsed:.1f}s ago); check depth_topic and the camera driver",
+                    throttle_duration_sec=2.0,
+                )
+            if odom_stale:
+                elapsed = (now - self.odom_time) if self.odom_time is not None else -1.0
+                self.get_logger().warning(
+                    f"[PathAware] no odometry on '{self.odom_topic}' "
+                    f"(last message {elapsed:.1f}s ago)",
+                    throttle_duration_sec=2.0,
+                )
 
         if self.state != NavState.RUNNING and self.path_builder.has_path:
             # Keep the robot still while paused / failed / errored, and refresh the stall window
