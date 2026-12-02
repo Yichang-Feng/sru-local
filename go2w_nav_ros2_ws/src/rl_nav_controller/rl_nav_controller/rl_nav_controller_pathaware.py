@@ -232,6 +232,8 @@ class PathAwareController(Node):
         self.last_control_time = 0.0
         self._first_depth_logged = False
         self._first_cmd_logged = False
+        self._depth_stats_logged = False
+        self._last_depth_stats = 0.0
 
         self.raw_path_w = None  # planner points in world, terrain-surface z
         self.segment_goal_w = None
@@ -819,6 +821,8 @@ class PathAwareController(Node):
         else:
             array = array.astype(np.float32)
 
+        self._log_depth_stats(array)
+
         finite = np.isfinite(array)
         far = ~finite | (array > self.max_depth)
         near = finite & (array < self.min_depth)
@@ -826,6 +830,47 @@ class PathAwareController(Node):
         array[near] = self.invalid_depth_value
         resized = cv2.resize(array, (64, 40), interpolation=cv2.INTER_LINEAR)
         return resized[np.newaxis, np.newaxis, :, :].astype(np.float32)
+
+    def _log_depth_stats(self, array: np.ndarray) -> None:
+        """Report what the camera actually delivers (first frames, then 2 s at a time in debug).
+
+        The policy is far more sensitive to the depth image than to anything else in the
+        observation: on a straight 6.9 m path the exported v1p4 model commands ~1.35 m/s for a
+        training-shaped image and ~0.2 m/s when the image is empty or tilted well past the
+        training 20 deg. `top`/`bottom` row means also catch an upside-down mount (training sees
+        sky ~0 at the top and floor ~0.7-1.0 m at the bottom).
+        """
+        now = time.monotonic()
+        if self._depth_stats_logged and not (
+            self.debug_log and now - self._last_depth_stats > 2.0
+        ):
+            return
+        self._depth_stats_logged = True
+        self._last_depth_stats = now
+
+        finite = np.isfinite(array)
+        zero = float(np.mean(array == 0.0))
+        near = float(np.mean(finite & (array < self.min_depth)))
+        far = float(np.mean(finite & (array > self.max_depth)))
+        valid = finite & (array >= self.min_depth) & (array <= self.max_depth)
+        frac = float(np.mean(valid))
+        values = array[valid]
+        median = float(np.median(values)) if values.size else -1.0
+        rows = max(1, array.shape[0] // 5)
+        top = float(np.mean(array[:rows]))
+        bottom = float(np.mean(array[-rows:]))
+        message = (
+            f"[PathAware] depth stats {array.shape[1]}x{array.shape[0]}: valid={frac:.1%} "
+            f"zero={zero:.1%} near={near:.1%} far={far:.1%} median={median:.2f} m "
+            f"top={top:.2f} bottom={bottom:.2f}"
+        )
+        if frac < 0.05:
+            self.get_logger().warn(
+                message + " -- almost no usable depth; check the camera "
+                "(training: floor visible in the lower half, 0 in the sky)"
+            )
+        else:
+            self.get_logger().info(message)
 
     def _depth_embedding(self, depth: np.ndarray) -> np.ndarray:
         features = self.depth_session.run(None, {self._depth_input: depth})[0]
