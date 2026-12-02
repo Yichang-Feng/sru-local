@@ -1878,9 +1878,17 @@ class NavigationPolicyNode(Node):
             twist, self.robot_odom_time, self.robot_frame_id, self.twist_marker_publisher
         )
 
+        target_info = ''
+        if target_vec_b is not None:
+            tv = np.ravel(target_vec_b)
+            if tv.size >= 2:
+                target_info = (
+                    f', target_b=[{float(tv[0]):.2f}, {float(tv[1]):.2f}]'
+                    f', target_d={float(np.linalg.norm(tv[:2])):.2f}m'
+                )
         self.get_logger().info(
             f'Published cmd_vel: linear_x={twist.linear.x:.4f}, '
-            f'linear_y={twist.linear.y:.4f}, angular_z={twist.angular.z:.4f}'
+            f'linear_y={twist.linear.y:.4f}, angular_z={twist.angular.z:.4f}' + target_info
         )
         # Reset joystick deltas for next cycle
         self._reset_joystick()
@@ -2399,9 +2407,16 @@ class NavigationPolicyNode(Node):
                 self._stop_robot()
 
         robot_pos_str = f"[{self.robot_pos_w[0]:.2f}, {self.robot_pos_w[1]:.2f}, {self.robot_pos_w[2]:.2f}]"
+        goal_stamp = msg.header.stamp
+        goal_stamp_s = goal_stamp.sec + goal_stamp.nanosec * 1e-9
+        # The point is projected with the pose at receipt; this age shows how
+        # stale the upstream frame was (capture -> latch latency).
+        goal_age = self.robot_odom_time - goal_stamp_s if goal_stamp_s > 0.0 else None
+        age_str = f' stamp_age={goal_age * 1000.0:.0f}ms' if goal_age is not None else ""
         self.get_logger().info(
             '\033[96m' +
-            f'[VLN] base goal=[{p_b[0]:.2f}, {p_b[1]:.2f}, {p_b[2]:.2f}] ({dist_b:.2f}m) -> '
+            f'[VLN] base goal=[{p_b[0]:.2f}, {p_b[1]:.2f}, {p_b[2]:.2f}] ({dist_b:.2f}m) '
+            f'frame={msg.header.frame_id.strip() or "-"}{age_str} -> '
             f'world=[{self.target_pos_w[0]:.2f}, {self.target_pos_w[1]:.2f}, {self.target_pos_w[2]:.2f}], '
             f'target_yaw: {self.target_yaw_w:.2f} rad ({np.degrees(self.target_yaw_w):.1f}°), '
             f'Robot: {robot_pos_str}. Arrival radius: {self.base_goal_arrive_threshold:.2f}m.'
