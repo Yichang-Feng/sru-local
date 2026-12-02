@@ -509,13 +509,26 @@ class PathObsBuilder:
         if pose is None:
             self.s_track = 0.0
         else:
-            coarse_b, _ = geom.to_base(pose[0], pose[1])
-            self.s_track = project_to_path(coarse_b, geom.cum_coarse).s_glob
+            self.s_track = self.realign(pose[0], pose[1])
         return geom
 
     def reset(self) -> None:
         """Forget the tracker position but keep the latched route (e.g. after a pause)."""
         self.s_track = 0.0
+
+    def realign(self, position_w: np.ndarray, orientation_w: np.ndarray) -> float:
+        """Re-initialise `s_track` from the current projection onto the latched route.
+
+        Used when control resumes (A button / explicit resume): the robot may have been pushed,
+        carried or driven manually while the tracker was frozen, and the old value would then point
+        the local window at the road behind it. The simulation has no equivalent because it never
+        pauses an episode; this mirrors `PathTracker.realign_to_robot` in ``~/sru-local``.
+        """
+        if self.geometry is None:
+            raise RuntimeError("no path latched; call set_path() first")
+        coarse_b, _ = self.geometry.to_base(position_w, orientation_w)
+        self.s_track = project_to_path(coarse_b, self.geometry.cum_coarse).s_glob
+        return self.s_track
 
     def clear(self) -> None:
         """Forget the route as well (end of a task segment)."""

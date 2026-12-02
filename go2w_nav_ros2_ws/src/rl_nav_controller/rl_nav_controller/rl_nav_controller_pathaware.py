@@ -212,7 +212,11 @@ class PathAwareController(Node):
         self.last_state_change_time = time.monotonic()
         self.goal_reached_latched = False
         self.user_pause_latched = False
-        self.chassis_motion_enabled = True
+        # Same convention as ~/sru-local: the motion gate is closed until an explicit
+        # /motion_enabled=True arrives (the chassis bridge publishes it on the A/B buttons).
+        # While it is closed the robot cannot move, so "no progress" is not a blockage.
+        self.chassis_motion_enabled = False
+        self._last_motion_enable_true_time = -1.0e9
 
         self.robot_pos_w = None
         self.robot_quat_w = None
@@ -449,10 +453,24 @@ class PathAwareController(Node):
                 f"[PathAware] path replanned within the segment ({len(points)} points); hidden state kept"
             )
 
-        if self.chassis_motion_enabled and not self.user_pause_latched:
-            self.set_state(NavState.RUNNING, reason="global path received")
+        if self.state == NavState.STOPPED:
+            # STOPPED means an explicit /mission/control pause or a cancelled (empty) path, exactly
+            # as in ~/sru-local: keep the retained path and stay stopped until resume / A.
+            self.brake()
+            self.get_logger().info(
+                f"[PathAware] path updated while STOPPED ({len(points)} points); retained in "
+                "memory, robot stays stopped until an explicit resume"
+            )
         else:
-            self.set_state(NavState.STOPPED, reason="global path received while paused")
+            self.set_state(NavState.RUNNING, reason="global path received")
+            if not self.chassis_motion_enabled or self.user_pause_latched:
+                # B emergency stop: the mission is still in progress (RUNNING) but the chassis
+                # must not be driven. A will resume from the current projection.
+                self.brake()
+                self.get_logger().info(
+                    "[PathAware] path received while the motion gate is closed: state RUNNING, "
+                    "robot braked until A"
+                )
 
     def mission_control_callback(self, msg: String) -> None:
         raw = msg.data.strip()
@@ -475,25 +493,85 @@ class PathAwareController(Node):
             self.user_pause_latched = False
             if self.state == NavState.ERROR:
                 self.get_logger().error("[PathAware] cannot resume from error; recover the sensor first")
-            elif self.path_builder.has_path:
-                self._reset_progress_watchdogs()
-                self.segment_start_time = time.monotonic()
-                self.set_state(NavState.RUNNING, reason=f"/mission/control '{cmd}' (resumed)")
+            elif self.state in (NavState.STOPPED, NavState.IDLE, NavState.FAILED):
+                if self.path_builder.has_path:
+                    self._realign_tracker()
+                    self._reset_progress_watchdogs()
+                    self.segment_start_time = time.monotonic()
+                    self.set_state(NavState.RUNNING, reason=f"/mission/control '{cmd}' (resumed)")
+                else:
+                    self.set_state(NavState.IDLE, reason="resume with no latched path")
             else:
-                self.set_state(NavState.IDLE, reason="resume with no latched path")
+                self.get_logger().info(
+                    f"[PathAware] /mission/control '{cmd}': already {self.state.value}, pause latch cleared"
+                )
         else:
             self.get_logger().warn(f"[PathAware] unknown mission command '{msg.data}'")
 
     def motion_enable_callback(self, msg: Bool) -> None:
+        """Chassis motion gate (A/B on the remote), same semantics as ``~/sru-local``.
+
+        * B (``False``) is an **emergency stop of the chassis, not a task abort**: brake, keep the
+          path, keep the state (RUNNING while a mission is in progress), and keep the stall window
+          fresh so the stop can never be reported as blocked. A new path arriving while the gate is
+          closed is retained and the state stays RUNNING (braked until A).
+        * A (``True``) clears the pause latch and, if a path is latched, resumes tracking from the
+          robot's *current* projection -- including from STOPPED, which is what the old node does.
+          The previous implementation only restarted when the state was already RUNNING, so a path
+          received while the gate was closed left the node STOPPED forever.
+        """
         enabled = bool(msg.data)
+        now = time.monotonic()
+        duplicate_true = enabled and (now - self._last_motion_enable_true_time) < 0.4
+        if enabled:
+            self._last_motion_enable_true_time = now
         self.chassis_motion_enabled = enabled
-        self.get_logger().info(f"[PathAware] {self.motion_enable_topic}={enabled}")
+        self.get_logger().info(
+            f"[PathAware] {self.motion_enable_topic}={enabled} (state={self.state.value})"
+        )
+
         if not enabled:
+            self.user_pause_latched = True
             self.brake()
             self._reset_progress_watchdogs()
+            self.get_logger().warn(
+                "[PathAware] motion gate closed (B): braked, path retained, state stays "
+                f"{self.state.value}; press A to resume"
+            )
             return
-        if self.state == NavState.RUNNING and self.path_builder.has_path:
+
+        if self.state == NavState.STOPPED and duplicate_true:
+            self.get_logger().info(
+                "[PathAware] duplicate /motion_enabled=True while paused: ignored (only a fresh A resumes)"
+            )
+            return
+
+        self.user_pause_latched = False
+        if self.state == NavState.STOPPED:
+            if self.path_builder.has_path:
+                self._realign_tracker()
+                self.goal_reached_latched = False
+                self._reset_progress_watchdogs()
+                self.set_state(NavState.RUNNING, reason="motion enabled: resumed retained path")
+            else:
+                self.set_state(NavState.IDLE, reason="motion enabled with no path")
+        elif self.state == NavState.RUNNING and self.path_builder.has_path:
+            self._realign_tracker()
             self._reset_progress_watchdogs()
+            self.get_logger().info(
+                "[PathAware] motion enabled (A): RUNNING, stall watchdog re-armed"
+            )
+        else:
+            self.get_logger().info(
+                f"[PathAware] motion enabled (A): pause latch cleared (state stays {self.state.value})"
+            )
+
+    def _realign_tracker(self) -> None:
+        """Re-project `s_track` onto the latched route (after a pause / gate reopen)."""
+        if not self.path_builder.has_path or not self.odom_ready:
+            return
+        self.path_builder.realign(self.robot_pos_w, self.robot_quat_w)
+        self.blocked_ref_progress = self.path_builder.s_track
 
     def depth_callback(self, msg: Image) -> None:
         self.last_depth_time = time.monotonic()
@@ -530,8 +608,16 @@ class PathAwareController(Node):
 
     # ------------------------------------------------------------------ control loop
     def control_step(self) -> None:
-        if self.state != NavState.RUNNING or not self.chassis_motion_enabled:
+        if self.state != NavState.RUNNING:
             self.brake()
+            return
+        if not self.chassis_motion_enabled:
+            # Motion gate closed (B / not yet enabled): never drive, and keep the stall window
+            # fresh -- the chassis cannot move, so "no progress" is not a blockage.
+            self.brake()
+            self.blocked_ref_time = time.monotonic()
+            if self.path_builder.has_path:
+                self.blocked_ref_progress = self.path_builder.s_track
             return
         if not self.path_builder.has_path or self.depth_image is None:
             self.brake()
@@ -618,24 +704,35 @@ class PathAwareController(Node):
             self._first_cmd_logged = True
 
     def _check_watchdogs(self, now: float, step, speed: float) -> bool:
-        """Return False when the tick must not drive the robot."""
-        if self.segment_start_time is not None and now - self.segment_start_time > self.segment_timeout:
-            self._fail_or_log("segment_timeout", "segment timeout")
-            return False
+        """Return False only when this tick must not drive the robot.
 
-        if abs(step.s_track - self.blocked_ref_progress) > self.blocked_min_progress:
+        Mirrors ``~/sru-local``: with ``report_failure=false`` a watchdog is a *log*, not a stop.
+        The old node kept publishing commands so the policy could still steer out of a slow patch;
+        braking on every tick here turned "slow near an obstacle" into "permanently stopped".
+        """
+        if self.segment_start_time is not None and now - self.segment_start_time > self.segment_timeout:
+            if not self._fail_or_log("segment_timeout", "segment timeout"):
+                return False
+
+        # The old `BlockedDetector` clears its window when the robot makes progress *or* is still
+        # moving faster than the threshold; only a genuine standstill can accumulate.
+        if (
+            abs(step.s_track - self.blocked_ref_progress) > self.blocked_min_progress
+            or speed >= self.blocked_speed
+        ):
             self.blocked_ref_progress = step.s_track
             self.blocked_ref_time = now
-        elif now - self.blocked_ref_time > self.blocked_timeout and speed < self.blocked_speed:
-            self._fail_or_log("blocked", "no progress along the path")
-            return False
+        elif now - self.blocked_ref_time > self.blocked_timeout:
+            if not self._fail_or_log("blocked", "no progress along the path"):
+                return False
 
         if step.distance_to_path > self.off_path_limit:
             if self.off_path_since is None:
                 self.off_path_since = now
             elif now - self.off_path_since > self.off_path_timeout:
-                self._fail_or_log("off_path", f"distance to path {step.distance_to_path:.2f} m")
-                return False
+                self.off_path_since = None  # report once per window, not every tick
+                if not self._fail_or_log("off_path", f"distance to path {step.distance_to_path:.2f} m"):
+                    return False
         else:
             self.off_path_since = None
         return True
@@ -694,14 +791,18 @@ class PathAwareController(Node):
             )
             self.publish_status()
 
-    def _fail_or_log(self, error_msg: str, reason: str) -> None:
+    def _fail_or_log(self, error_msg: str, reason: str) -> bool:
+        """Report a watchdog verdict. Returns True when the tick may keep driving."""
         if self.report_failure:
             new_state = NavState.ERROR if error_msg in ("camera_lost", "odom_lost") else NavState.FAILED
             self.set_state(new_state, reason=reason, error_msg=error_msg)
-        else:
-            self.get_logger().warn(
-                f"[PathAware] watchdog ({error_msg}): {reason}; failure reporting disabled"
-            )
+            self.get_logger().warn(f"[PathAware] watchdog ({error_msg}): {reason}")
+            return False
+        self.get_logger().warn(
+            f"[PathAware] watchdog ({error_msg}): {reason}; report_failure=false -> continuing",
+            throttle_duration_sec=3.0,
+        )
+        return True
 
     def format_status_json(self) -> str:
         state_value = self.state.value
@@ -746,6 +847,13 @@ class PathAwareController(Node):
                     f"(last message {elapsed:.1f}s ago)",
                     throttle_duration_sec=2.0,
                 )
+            if not self.chassis_motion_enabled:
+                # Gate closed: the chassis cannot move, so keep the stall window fresh (B is an
+                # emergency stop, not a blockage) and make sure no command is latched.
+                self.brake()
+                self.blocked_ref_time = now
+                if self.path_builder.has_path:
+                    self.blocked_ref_progress = self.path_builder.s_track
 
         if self.state != NavState.RUNNING and self.path_builder.has_path:
             # Keep the robot still while paused / failed / errored, and refresh the stall window
