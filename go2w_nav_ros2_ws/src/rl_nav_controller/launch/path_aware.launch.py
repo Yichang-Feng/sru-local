@@ -56,7 +56,7 @@ def generate_launch_description() -> LaunchDescription:
             "0.5",
             "全局规划已经加到 /global_path 上的抬高 (m)，节点只补差值（global_planner.yaml）",
         ),
-        _arg("local_horizon_m", "6.0", "局部路径窗口长度 (m)"),
+        _arg("local_horizon_m", "2.0", "局部路径窗口长度 (m)，v1.6 训练值 2.0（5 点）"),
         _arg("control_frequency", "5.0", "策略推理频率 (Hz)，训练为 5 Hz"),
         # safety / lifecycle
         _arg("camera_timeout", "0.5", "深度帧超时 (s)"),

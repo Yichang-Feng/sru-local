@@ -35,7 +35,7 @@ rl_nav_controller:
     path_z_offset: 0.5
     goal_z_offset: 0.5
     planner_path_z_offset: 0.5
-    local_horizon_m: 6.0
+    local_horizon_m: 2.0
     control_frequency: 5.0
 
     # --- 安全 / 生命周期 ---

@@ -1,11 +1,14 @@
 {
-  "source_checkpoint": "/home/yichangfeng/sru-path-aware/IsaacLab/logs/rsl_rl/b2w_navigation_mdpo/2026-11-28_10-22-18_b2w_pathfix_v1p4/model_3999.pt",
-  "iteration": 3999,
-  "num_actor_obs": 2697,
-  "num_critic_obs": 5834,
+  "source_checkpoint": "/home/yichangfeng/sru-path-aware/IsaacLab/logs/rsl_rl/b2w_navigation_mdpo/2026-12-01_21-04-02_b2w_pathfix_v1p6_sigfix/model_4000.pt",
+  "iteration": 4000,
+  "num_actor_obs": 2657,
+  "num_critic_obs": 5794,
   "num_actions": 3,
-  "path_length": 120,
-  "num_waypoints": 30,
+  "path_length": 80,
+  "num_waypoints": 20,
+  "near_far_attention": true,
+  "local_path_points": 5,
+  "local_path_horizon_m": 2.0,
   "image_input_dims": [
     64,
     5,
@@ -26,7 +29,7 @@
     "target_position:4",
     "distance_to_path:1",
     "target_path:60",
-    "target_path_local:60",
+    "target_path_local:20",
     "depth_image:2560"
   ]
 }

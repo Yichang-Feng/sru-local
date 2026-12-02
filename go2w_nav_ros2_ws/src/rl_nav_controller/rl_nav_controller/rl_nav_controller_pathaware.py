@@ -5,8 +5,8 @@ Same role as the old ``rl_nav_controller_stairs`` node -- subscribe to the globa
 ``/cmd_vel`` and ``/local_planner/status`` -- but the observation and the policy are the
 path-aware pair:
 
-    obs 2697 = [proprio 17 | path 120 | depth 2560]
-    path 120 = [target_path 60 | target_path_local 60]        (see path_obs.py)
+    obs 2657 = [proprio 17 | path 80 | depth 2560]
+    path 80  = [target_path 60 | target_path_local 20]        (see path_obs.py)
     policy.onnx      : obs -> pre-tanh action (3), with explicit h/c inputs and outputs
     vae_encoder.onnx : 1x1x40x64 depth -> 1x64x5x8 features, flattened to 2560
 
@@ -942,11 +942,11 @@ class PathAwareController(Node):
     def _log_depth_stats(self, array: np.ndarray) -> None:
         """Report what the camera actually delivers (first frames, then 2 s at a time in debug).
 
-        The policy is far more sensitive to the depth image than to anything else in the
-        observation: on a straight 6.9 m path the exported v1p4 model commands ~1.35 m/s for a
-        training-shaped image and ~0.2 m/s when the image is empty or tilted well past the
-        training 20 deg. `top`/`bottom` row means also catch an upside-down mount (training sees
-        sky ~0 at the top and floor ~0.7-1.0 m at the bottom).
+        On a flat straight path v1.6 barely reads the depth image (the path and the 2 m local
+        block carry the motion), but stairs, doorways and obstacles depend on it, and the image
+        only means what it did in training if the camera geometry matches (64x40, ~106x79 deg,
+        20 deg down, 0.78 m above the floor). `top`/`bottom` row means catch an upside-down mount
+        (training sees sky ~0 at the top and floor ~0.7-1.0 m at the bottom).
         """
         now = time.monotonic()
         if self._depth_stats_logged and not (
