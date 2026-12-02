@@ -15,7 +15,8 @@ rl_nav_controller:
     start_navi_topic: /startNavi
     motion_enable_topic: /motion_enabled
     odom_topic: /lio/robo/odom
-    odom_twist_frame: body
+    # Super-LIO 的 twist 在 odom/world 系（v 和 w 都是），进观测前需旋到 base；训练是 base 系速度。
+    odom_twist_frame: world
     depth_topic: /camera/depth/image_rect_raw
     map_frame: world
     odom_frame: ""
@@ -29,8 +30,11 @@ rl_nav_controller:
     use_cuda: true
 
     # --- 观测 / 路径 ---
+    # 全局规划自身已把 /global_path 抬高 planner_path_z_offset（global_planner.yaml 的 path_z_offset）。
+    # 节点只补差值，使观测到的路径最终是 terrain + path_z_offset。
     path_z_offset: 0.5
     goal_z_offset: 0.5
+    planner_path_z_offset: 0.5
     local_horizon_m: 6.0
     control_frequency: 5.0
 
@@ -50,3 +54,5 @@ rl_nav_controller:
     action_alpha_vy: 0.5
     action_alpha_wz: 0.5
     auto_unlock_bridge: true
+    # 每秒打印一行 cmd / 里程计速度 / s_track / d_path，上车调参时打开
+    debug_log: false

@@ -140,7 +140,10 @@ class PathAwareController(Node):
         odom_frame_param = str(self.declare_parameter("odom_frame", "").value).strip()
         self._odom_frame_locked = bool(odom_frame_param)
         self.odom_frame = odom_frame_param or self.map_frame or "world"
-        self.odom_twist_frame = str(self.declare_parameter("odom_twist_frame", "body").value).lower()
+        # Super-LIO publishes the base twist in the ODOM/WORLD frame (see `ESKF::Predict`:
+        # "state_robot.v and state_robot.w ... both in the ODOM frame"), for `/lio/robo/odom` and
+        # `/loc/robo/odom` alike. The policy was trained on base-frame velocities, so rotate.
+        self.odom_twist_frame = str(self.declare_parameter("odom_twist_frame", "world").value).lower()
 
         self.policy_onnx = self.declare_parameter("policy_onnx", "").value
         self.depth_encoder_onnx = self.declare_parameter("depth_encoder_onnx", "").value
@@ -151,8 +154,18 @@ class PathAwareController(Node):
         self.max_depth = float(self.declare_parameter("max_depth", 10.0).value)
         self.invalid_depth_value = float(self.declare_parameter("invalid_depth_value", 0.0).value)
 
+        # Height contract. Training observes the path at `terrain + 0.5 m` and the goal at
+        # `terrain + U(0.2, 0.8)`. The global planner already lifts `/global_path` by its own
+        # `path_z_offset` (0.5 m in go2w_nav_ros2_ws/src/global_planner/config/global_planner.yaml),
+        # so only the *remaining* difference may be added here -- adding 0.5 again put the whole
+        # path 1 m above the base and turned every observed path vector upwards.
         self.path_z_offset = float(self.declare_parameter("path_z_offset", 0.5).value)
         self.goal_z_offset = float(self.declare_parameter("goal_z_offset", 0.5).value)
+        self.planner_path_z_offset = float(
+            self.declare_parameter("planner_path_z_offset", 0.5).value
+        )
+        self._extra_path_z = self.path_z_offset - self.planner_path_z_offset
+        self._extra_goal_z = self.goal_z_offset - self.planner_path_z_offset
         self.local_horizon_m = float(self.declare_parameter("local_horizon_m", LOCAL_HORIZON_M).value)
 
         self.camera_timeout = float(self.declare_parameter("camera_timeout", 0.5).value)
@@ -172,6 +185,7 @@ class PathAwareController(Node):
         self.alpha_vy = float(self.declare_parameter("action_alpha_vy", 0.5).value)
         self.alpha_wz = float(self.declare_parameter("action_alpha_wz", 0.5).value)
         self.auto_unlock_bridge = _as_bool(self.declare_parameter("auto_unlock_bridge", True).value)
+        self.debug_log = _as_bool(self.declare_parameter("debug_log", False).value)
 
         # ---------------------------------------------------------------- models
         policy_path = self._resolve_model(self.policy_onnx, "policy.onnx")
@@ -206,6 +220,11 @@ class PathAwareController(Node):
         self.robot_ang_vel = np.zeros(3, dtype=np.float64)
         self.odom_time = None
         self.odom_ready = False
+        if self.odom_twist_frame not in ("body", "world"):
+            self.get_logger().warn(
+                f"[PathAware] unknown odom_twist_frame '{self.odom_twist_frame}'; assuming 'world'"
+            )
+            self.odom_twist_frame = "world"
         self.odom_twist_is_body = self.odom_twist_frame == "body"
 
         self.depth_image = None
@@ -227,11 +246,12 @@ class PathAwareController(Node):
         self.last_action = np.zeros(3, dtype=np.float64)
         self.prev_cmd = np.zeros(3, dtype=np.float64)
         self._start_navi_sent = False
+        self._diag_pending = False
         self._goal_reached_time = None
         self._tf_buffer = None
         self._tf_listener = None
 
-        self.path_builder = PathObsBuilder(z_offset=self.path_z_offset, horizon_m=self.local_horizon_m)
+        self.path_builder = PathObsBuilder(z_offset=self._extra_path_z, horizon_m=self.local_horizon_m)
 
         # ---------------------------------------------------------------- ROS I/O
         self.bridge = CvBridge()
@@ -260,6 +280,15 @@ class PathAwareController(Node):
         self.get_logger().info(
             f"[PathAware] ready: policy={self._policy_name}, encoder={self._encoder_name}, "
             f"{self.control_frequency:.1f} Hz, obs={OBS_DIM}"
+        )
+        self.get_logger().info(
+            f"[PathAware] height: planner +{self.planner_path_z_offset:.2f} m, "
+            f"obs path +{self.path_z_offset:.2f} m (adding {self._extra_path_z:+.2f}), "
+            f"obs goal +{self.goal_z_offset:.2f} m (adding {self._extra_goal_z:+.2f})"
+        )
+        self.get_logger().info(
+            f"[PathAware] odom twist frame: {self.odom_twist_frame}"
+            + ("" if self.odom_twist_is_body else " -> rotated into base")
         )
 
     # ------------------------------------------------------------------ model helpers
@@ -383,8 +412,10 @@ class PathAwareController(Node):
             self.get_logger().error("[PathAware] path rejected: need at least 2 distinct points")
             return
 
+        # The endpoint already carries the planner's own lift; take it back before applying the
+        # goal height the training distribution expects.
         new_goal = np.array(
-            [points[-1, 0], points[-1, 1], points[-1, 2] + self.goal_z_offset], dtype=np.float64
+            [points[-1, 0], points[-1, 1], points[-1, 2] + self._extra_goal_z], dtype=np.float64
         )
         is_new_segment = (
             not self.path_builder.has_path
@@ -520,6 +551,18 @@ class PathAwareController(Node):
 
         # Goal dwell: 8 consecutive steps inside 0.8 m and slower than 0.25 m/s (training's rule).
         dist_goal = float(np.linalg.norm((self.robot_pos_w - goal_w)[:2]))
+        if self._diag_pending:
+            # One line per segment: the three numbers that tell a bad observation from a bad
+            # chassis. `z(base)` should hover around +0.1..+0.2 m on flat ground (path lifted
+            # 0.5 m above the terrain, base_link ~0.35 m up); ~+0.6 m means the planner's lift was
+            # applied twice.
+            self._diag_pending = False
+            dz = self.path_builder.geometry.points_w[:, 2] - self.robot_pos_w[2]
+            self.get_logger().info(
+                f"[PathAware] path diag: {self.path_builder.geometry.length:.1f} m coarse, "
+                f"z(base) {dz.min():+.2f}..{dz.max():+.2f} m, s_track={step.s_track:.2f} m, "
+                f"d_path={step.distance_to_path:.2f} m, goal={dist_goal:.2f} m"
+            )
         if dist_goal <= self.goal_radius and speed < self.goal_speed:
             self.goal_dwell_count += 1
         else:
@@ -558,6 +601,13 @@ class PathAwareController(Node):
         alpha = np.array([self.alpha_vx, self.alpha_vy, self.alpha_wz], dtype=np.float64)
         self.prev_cmd = alpha * self.prev_cmd + (1.0 - alpha) * cmd
         self._publish_cmd(self.prev_cmd)
+        if self.debug_log:
+            self.get_logger().info(
+                f"[PathAware] cmd vx={self.prev_cmd[0]:+.2f} vy={self.prev_cmd[1]:+.2f} "
+                f"wz={self.prev_cmd[2]:+.2f} | odom_speed={speed:.2f} m/s "
+                f"s_track={step.s_track:.2f} d_path={step.distance_to_path:.2f}",
+                throttle_duration_sec=1.0,
+            )
         if not self._first_cmd_logged:
             self.get_logger().info(
                 f"[PathAware] first cmd_vel: vx={self.prev_cmd[0]:.3f} "
@@ -596,6 +646,7 @@ class PathAwareController(Node):
         self.last_action = np.zeros(3, dtype=np.float64)
         self.prev_cmd = np.zeros(3, dtype=np.float64)
         self.goal_dwell_count = 0
+        self._diag_pending = True
         self._reset_progress_watchdogs()
 
     def _reset_progress_watchdogs(self) -> None:

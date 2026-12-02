@@ -37,7 +37,7 @@ def generate_launch_description() -> LaunchDescription:
         _arg("start_navi_topic", "/startNavi", "底盘安全总闸"),
         _arg("motion_enable_topic", "/motion_enabled", "手柄 A/B 运动门"),
         _arg("odom_topic", "/lio/robo/odom", "里程计 (nav_msgs/Odometry)"),
-        _arg("odom_twist_frame", "body", "odom twist 所在坐标系: body | world"),
+        _arg("odom_twist_frame", "world", "odom twist 所在坐标系: world（Super-LIO 实机约定）| body"),
         _arg("depth_topic", "/camera/depth/image_rect_raw", "深度图 (sensor_msgs/Image)"),
         _arg("map_frame", "world", "路径/目标的默认规划帧名（odom_frame 留空时的备选）"),
         _arg("odom_frame", "", "里程计位姿所在坐标系；留空则用 /odom 的 header.frame_id"),
@@ -49,8 +49,13 @@ def generate_launch_description() -> LaunchDescription:
         _arg("depth_encoder_onnx", "", "vae_encoder.onnx；留空则同上"),
         _arg("use_cuda", "true", "ONNX Runtime 优先使用 CUDA provider"),
         # observation / path
-        _arg("path_z_offset", "0.5", "路径 z 抬高量 (m)，训练值 0.5"),
-        _arg("goal_z_offset", "0.5", "目标点 z 抬高量 (m)，训练为 U(0.2,0.8) 的中值"),
+        _arg("path_z_offset", "0.5", "观测中路径应有的抬高 (m)，训练值 0.5"),
+        _arg("goal_z_offset", "0.5", "观测中目标应有的抬高 (m)，训练为 U(0.2,0.8) 的中值"),
+        _arg(
+            "planner_path_z_offset",
+            "0.5",
+            "全局规划已经加到 /global_path 上的抬高 (m)，节点只补差值（global_planner.yaml）",
+        ),
         _arg("local_horizon_m", "6.0", "局部路径窗口长度 (m)"),
         _arg("control_frequency", "5.0", "策略推理频率 (Hz)，训练为 5 Hz"),
         # safety / lifecycle
@@ -67,6 +72,7 @@ def generate_launch_description() -> LaunchDescription:
         _arg("action_alpha_vy", "0.5", "指令低通系数 vy"),
         _arg("action_alpha_wz", "0.5", "指令低通系数 wz"),
         _arg("auto_unlock_bridge", "true", "首次收到里程计后置 /startNavi=True；退出时置 False"),
+        _arg("debug_log", "false", "每秒打印 cmd / 速度 / s_track / d_path"),
     ]
 
     node = Node(
@@ -98,6 +104,7 @@ def generate_launch_description() -> LaunchDescription:
                 "use_cuda": LaunchConfiguration("use_cuda"),
                 "path_z_offset": LaunchConfiguration("path_z_offset"),
                 "goal_z_offset": LaunchConfiguration("goal_z_offset"),
+                "planner_path_z_offset": LaunchConfiguration("planner_path_z_offset"),
                 "local_horizon_m": LaunchConfiguration("local_horizon_m"),
                 "control_frequency": LaunchConfiguration("control_frequency"),
                 "camera_timeout": LaunchConfiguration("camera_timeout"),
@@ -113,6 +120,7 @@ def generate_launch_description() -> LaunchDescription:
                 "action_alpha_vy": LaunchConfiguration("action_alpha_vy"),
                 "action_alpha_wz": LaunchConfiguration("action_alpha_wz"),
                 "auto_unlock_bridge": LaunchConfiguration("auto_unlock_bridge"),
+                "debug_log": LaunchConfiguration("debug_log"),
             }
         ],
     )
