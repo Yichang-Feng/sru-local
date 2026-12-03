@@ -1,6 +1,6 @@
 {
-  "source_checkpoint": "/home/yichangfeng/sru-path-aware/IsaacLab/logs/rsl_rl/b2w_navigation_mdpo/2026-12-01_21-04-02_b2w_pathfix_v1p6_sigfix/model_4000.pt",
-  "iteration": 4000,
+  "source_checkpoint": "/home/yichangfeng/sru-path-aware/IsaacLab/logs/rsl_rl/b2w_navigation_mdpo/2026-12-02_14-24-10_b2w_pathfix_v1p6_sigfix/model_5999.pt",
+  "iteration": 5999,
   "num_actor_obs": 2657,
   "num_critic_obs": 5794,
   "num_actions": 3,
