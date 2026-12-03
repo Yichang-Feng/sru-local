@@ -64,7 +64,7 @@ def generate_launch_description() -> LaunchDescription:
         _arg("blocked_timeout", "4.0", "停滞判定窗口 (s)"),
         _arg("off_path_limit", "1.6", "离路径上限 (m)，训练最宽支付门 1.6 m"),
         _arg("off_path_timeout", "2.0", "离路径持续超限时间 (s)"),
-        _arg("segment_timeout", "180.0", "单段任务超时 (s)"),
+        _arg("segment_timeout", "0.0", "单段任务超时 (s)，0 = 关闭（sru-local 无此项，mission 超时归上层）"),
         _arg("goal_radius", "0.8", "到点半径 (m)，训练成功判据"),
         _arg("goal_speed", "0.25", "到点速度阈值 (m/s)，训练成功判据"),
         _arg("goal_dwell_steps", "8", "到点连续步数，训练成功判据"),

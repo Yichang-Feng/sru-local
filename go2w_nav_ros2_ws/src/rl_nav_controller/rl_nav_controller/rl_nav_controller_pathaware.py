@@ -175,7 +175,11 @@ class PathAwareController(Node):
         self.blocked_speed = float(self.declare_parameter("blocked_speed", 0.1).value)
         self.off_path_limit = float(self.declare_parameter("off_path_limit", 1.6).value)
         self.off_path_timeout = float(self.declare_parameter("off_path_timeout", 2.0).value)
-        self.segment_timeout = float(self.declare_parameter("segment_timeout", 180.0).value)
+        # Optional mission-level timeout. sru-local has no equivalent: its upper layer owns the
+        # mission clock. Kept off by default (0 = disabled) so a slow segment can never produce a
+        # spurious verdict here; set > 0 to enable (seconds since the path arrived, excluding
+        # pauses -- A / resume re-arm it).
+        self.segment_timeout = float(self.declare_parameter("segment_timeout", 0.0).value)
 
         self.goal_radius = float(self.declare_parameter("goal_radius", 0.8).value)
         self.goal_speed = float(self.declare_parameter("goal_speed", 0.25).value)
@@ -552,12 +556,14 @@ class PathAwareController(Node):
                 self._realign_tracker()
                 self.goal_reached_latched = False
                 self._reset_progress_watchdogs()
+                self.segment_start_time = time.monotonic()
                 self.set_state(NavState.RUNNING, reason="motion enabled: resumed retained path")
             else:
                 self.set_state(NavState.IDLE, reason="motion enabled with no path")
         elif self.state == NavState.RUNNING and self.path_builder.has_path:
             self._realign_tracker()
             self._reset_progress_watchdogs()
+            self.segment_start_time = time.monotonic()
             self.get_logger().info(
                 "[PathAware] motion enabled (A): RUNNING, stall watchdog re-armed"
             )
@@ -710,7 +716,11 @@ class PathAwareController(Node):
         The old node kept publishing commands so the policy could still steer out of a slow patch;
         braking on every tick here turned "slow near an obstacle" into "permanently stopped".
         """
-        if self.segment_start_time is not None and now - self.segment_start_time > self.segment_timeout:
+        if (
+            self.segment_timeout > 0.0
+            and self.segment_start_time is not None
+            and now - self.segment_start_time > self.segment_timeout
+        ):
             if not self._fail_or_log("segment_timeout", "segment timeout"):
                 return False
 
