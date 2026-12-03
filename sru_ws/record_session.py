@@ -1,331 +1,561 @@
 #!/usr/bin/env python3
-"""Record everything needed to explain a path-aware deployment run offline.
+"""Navigation diagnostics recorder -- parameters only, raw depth bytes, no image processing.
 
-The policy's inputs are all recordable from the outside: odometry, the global path, the depth
-image and the motion gate. This script snapshots them at the node's own control cadence (a depth
-frame every ``1/control_frequency`` seconds), so the run can be replayed later against
-``path_obs.py`` + ``policy.onnx`` -- the reproduced action can be compared with the recorded
-``/cmd_vel`` to separate "the policy decided this" from "the chassis did not follow".
+Same job as ``~/sru-robot-deployment/go2w_nav_ros2_ws/door_diagnostic_logger.py`` (same session
+layout, same kind of per-tick columns, same topics), with one deliberate difference: the robot
+does **no** image work. Depth frames are written to disk as the ROS message payload
+(``msg.data``, i.e. 16-bit millimetres for RealSense) with their width/height/encoding/step in a
+side index, and nothing is decoded, resized, colormapped or percentile'd here. That keeps CPU
+near zero; all preprocessing (64x40, min/max clipping, depth stats) is done offline with the
+exact deployment parameters recorded in ``session_meta.json``.
 
-Nothing is uploaded anywhere. The folder is written under ``--out`` (default ``~/nav_logs``,
-outside every git checkout) and can be copied home with ``scp -r``.
+Output (under ``--dir``, default ``~/door_diagnostics``)::
 
-Layout::
+    session_YYYYmmdd_HHMMSS_<tag>/
+        trajectory.csv      one row per tick at --rate (default 5 Hz)
+        paths/path_XXX.json raw /global_path points + world<-frame TF at receipt
+        depth_raw/depth_XXXXXX.raw   raw Image.data (no processing)
+        depth_raw/index.csv stamp/size/encoding/step of every saved frame
+        camera_info.json    first CameraInfo of the depth stream
+        controller_params.yaml  ros2 param dump of the controller (best effort)
+        session_meta.json   args, topics, policy_meta, TF snapshot, counts, start/end
+        ../latest -> this session
 
-    <out>/nav_YYYYmmdd_HHMMSS/
-        meta.json              args, topics, policy_meta snapshot, counts, start/end
-        ticks.csv              one row per control tick (depth-gated at control_frequency)
-        odom.csv               every /odom message, full rate
-        paths/path_000.npz     the raw /global_path message + world<-map TF at receipt
-        depth/depth_000000.npy 64x40 processed depth, float16 metres (the policy's input)
-        depth_full/full_000000.png   full-resolution 16-bit depth, throttled (--full-depth-hz)
-
-Tick columns::
-
-    t_mono,t_wall,depth_stamp,depth_file,odom_stamp,px,py,pz,qw,qx,qy,qz,vx,vy,vz,wx,wy,wz,
-    cmd_vx,cmd_vy,cmd_wz,state,motion_enabled,path_index
-
-The twist columns are the /odom values as published (Super-LIO publishes them in the odom/world
-frame); the node itself rotates them into the base frame for the observation, and the replay
-does the same. ``path_index`` is the index of the latest /global_path *received* before that
-tick (see ``paths/path_XXX.npz``).
+Depth is throttled (``--depth-hz``, default 1.0) and capped (``--depth-budget-gb``, default 2.0);
+a 848x480 16UC1 frame is ~814 KB, so 1 Hz is ~0.8 MB/s and 2 GB is about 40 minutes.
 
 Usage on the robot (after sourcing ROS)::
 
-    python3 record_session.py                     # ~/nav_logs/nav_...
-    python3 record_session.py --label stairs_down --duration 300
-    python3 record_session.py --depth-topic /camera/camera/depth/image_rect_raw --full-depth-hz 1
-    python3 record_session.py --control-frequency 5 --full-depth-hz 0   # processed depth only
-
-Copy the folder home:
-
-    scp -r agile@<robot-ip>:~/nav_logs/nav_20261203_101500 ~/Downloads/
+    python3 record_session.py stairs_down
+    python3 record_session.py stop_test --scene S3_door --note "run2" --duration 300
+    python3 record_session.py --no-depth                    # parameters only
+    python3 record_session.py --depth-hz 2 --depth-budget-gb 4
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import datetime
+import getpass
 import json
 import math
 import os
+import subprocess
 import time
-from datetime import datetime
 
-import cv2
-import numpy as np
 import rclpy
 import tf2_ros
-from rclpy.executors import ExternalShutdownException
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry, Path
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image, Imu
 from std_msgs.msg import Bool, String
 
-TICK_COLUMNS = [
-    "t_mono", "t_wall", "depth_stamp", "depth_file", "odom_stamp",
-    "px", "py", "pz", "qw", "qx", "qy", "qz",
-    "vx", "vy", "vz", "wx", "wy", "wz",
-    "cmd_vx", "cmd_vy", "cmd_wz", "state", "motion_enabled", "path_index",
+SCHEMA_VERSION = "3.0"
+
+CAMERA_DEFAULTS = {
+    "realsense": {
+        "depth_topic": "/camera/camera/depth/image_rect_raw",
+        "info_topic": "/camera/camera/depth/camera_info",
+    },
+    "zed": {
+        "depth_topic": "/zed/zed_node/depth/depth_registered",
+        "info_topic": "/zed/zed_node/depth/camera_info",
+    },
+}
+
+TRAJECTORY_COLUMNS = [
+    "frame_idx", "timestamp_iso", "epoch_sec",
+    # robot pose / attitude
+    "robot_x", "robot_y", "robot_z", "robot_yaw_deg", "robot_roll_deg", "robot_pitch_deg",
+    # odometry twist (as published; Super-LIO: odom/world frame)
+    "odom_vx", "odom_vy", "odom_vz", "odom_wx", "odom_wy", "odom_wz", "speed_mps",
+    # commands
+    "cmd_vx", "cmd_vy", "cmd_wz",
+    "raw_cmd_vx", "raw_cmd_vy", "raw_cmd_wz",
+    # navigation state / gates
+    "nav_state", "nav_state_msgs", "motion_enabled", "start_navi",
+    # goal
+    "goal_x", "goal_y", "goal_z", "goal_yaw_deg", "goal_dist", "goal_age_ms", "goal_source",
+    # latched path
+    "path_index", "path_points_count", "path_length", "path_dist_to_end",
+    # imu (latest sample)
+    "imu_ax", "imu_ay", "imu_az", "imu_gx", "imu_gy", "imu_gz", "imu_valid",
+    # raw depth pointer (no processing: size/encoding/step tell the offline reader how to parse)
+    "depth_file", "depth_stamp", "depth_age_ms",
+    "depth_width", "depth_height", "depth_encoding", "depth_step",
 ]
-ODOM_COLUMNS = [
-    "t_mono", "t_wall", "stamp", "frame",
-    "px", "py", "pz", "qw", "qx", "qy", "qz",
-    "vx", "vy", "vz", "wx", "wy", "wz",
+
+DEPTH_INDEX_COLUMNS = [
+    "index", "timestamp_iso", "epoch_sec", "stamp",
+    "file", "width", "height", "encoding", "step", "bytes",
 ]
 
 
 def parse_args() -> argparse.Namespace:
-    root = os.path.expanduser("~/nav_logs")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--out", default=root, help="parent directory (default: ~/nav_logs)")
-    parser.add_argument("--label", default="", help="free-form tag stored in meta.json")
+    parser.add_argument("tag", nargs="?", default="", help="session tag, e.g. stairs_down_run1")
+    parser.add_argument("--rate", "-r", type=float, default=5.0, help="trajectory rows per second (default 5)")
+    parser.add_argument("--dir", "-d", default="~/door_diagnostics", help="storage root (default ~/door_diagnostics)")
+    parser.add_argument("--scene", default="", help="scene id, e.g. S3_door")
+    parser.add_argument("--note", default="", help="free-form note")
+    parser.add_argument("--operator", default="", help="operator name (default: login user)")
     parser.add_argument("--duration", type=float, default=0.0, help="stop after N seconds (0 = forever)")
-    parser.add_argument("--depth-topic", default="/camera/camera/depth/image_rect_raw")
-    parser.add_argument("--odom-topic", default="/lio/robo/odom")
-    parser.add_argument("--cmd-topic", default="/cmd_vel")
+    parser.add_argument("--camera", choices=["auto", "realsense", "zed"], default="realsense")
+    parser.add_argument("--depth-topic", default="", help="override the depth topic")
+    parser.add_argument("--camera-info-topic", default="", help="override the CameraInfo topic")
     parser.add_argument("--path-topic", default="/global_path")
     parser.add_argument("--status-topic", default="/local_planner/status")
-    parser.add_argument("--motion-topic", default="/motion_enabled")
-    parser.add_argument("--odom-frame", default="world", help="frame the robot pose is in")
-    parser.add_argument("--map-frame", default="map", help="frame /global_path uses (fallback)")
-    parser.add_argument("--control-frequency", type=float, default=5.0, help="tick rate (the node's 5 Hz)")
-    parser.add_argument("--min-depth", type=float, default=0.25)
-    parser.add_argument("--max-depth", type=float, default=10.0)
-    parser.add_argument("--full-depth-hz", type=float, default=1.0, help="full-resolution PNG rate (0 = off)")
+    parser.add_argument("--goal-topic", default="/goal_3d", help="goal used by the global planner")
+    parser.add_argument("--goal-topic-alt", default="/goal_pose", help="optional second goal topic (tagged in goal_source)")
+    parser.add_argument("--cmd-topic", default="/cmd_vel")
+    parser.add_argument("--raw-cmd-topic", default="/path_manager/path_manager_ros/nav_vel")
+    parser.add_argument("--imu-topic", default="/livox/imu")
+    parser.add_argument("--no-imu", action="store_true")
+    parser.add_argument("--no-depth", action="store_true", help="parameters only, no raw depth")
+    parser.add_argument("--depth-hz", type=float, default=1.0, help="raw depth frames per second (default 1)")
+    parser.add_argument("--depth-budget-gb", type=float, default=2.0, help="stop writing depth past this size (0 = no cap)")
+    parser.add_argument("--param-node", default="rl_nav_controller", help="node to dump parameters from")
+    parser.add_argument("--no-param-dump", action="store_true")
+    parser.add_argument("--min-depth", type=float, default=0.25, help="recorded only: deployment min_depth")
+    parser.add_argument("--max-depth", type=float, default=10.0, help="recorded only: deployment max_depth")
     return parser.parse_args()
 
 
-def stamp_seconds(msg) -> float:
-    return float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+def quat_to_rpy(w: float, x: float, y: float, z: float) -> tuple[float, float, float]:
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    if norm < 1e-9:
+        return 0.0, 0.0, 0.0
+    w, x, y, z = w / norm, x / norm, y / norm, z / norm
+    roll = math.atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
+    pitch = math.asin(max(-1.0, min(1.0, 2.0 * (w * y - z * x))))
+    yaw = math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+    return math.degrees(roll), math.degrees(pitch), math.degrees(yaw)
 
 
-def quat_to_matrix(w: float, x: float, y: float, z: float) -> np.ndarray:
-    n = math.sqrt(w * w + x * x + y * y + z * z)
-    if n < 1e-9:
-        return np.eye(3)
-    w, x, y, z = w / n, x / n, y / n, z / n
-    return np.array(
-        [
-            [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
-            [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
-            [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
-        ]
-    )
+def quat_to_matrix(w: float, x: float, y: float, z: float) -> list[list[float]]:
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    if norm < 1e-9:
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    w, x, y, z = w / norm, x / norm, y / norm, z / norm
+    return [
+        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+    ]
+
+
+def fmt(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return ""
+        return f"{value:.9f}"
+    return str(value)
 
 
 class SessionRecorder(Node):
     def __init__(self, args: argparse.Namespace) -> None:
         super().__init__("path_aware_session_recorder")
         self.args = args
+        camera = CAMERA_DEFAULTS.get(args.camera, CAMERA_DEFAULTS["realsense"])
+        self.depth_topic = args.depth_topic or camera["depth_topic"]
+        self.info_topic = args.camera_info_topic or camera["info_topic"]
+        self.depth_enabled = not args.no_depth and args.depth_hz > 0.0
 
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.session_dir = os.path.join(os.path.abspath(os.path.expanduser(args.out)), f"nav_{stamp}")
-        self.paths_dir = os.path.join(self.session_dir, "paths")
-        self.depth_dir = os.path.join(self.session_dir, "depth")
-        self.full_dir = os.path.join(self.session_dir, "depth_full")
-        for directory in (self.session_dir, self.paths_dir, self.depth_dir, self.full_dir):
+        # ---------------------------------------------------------------- session directory
+        base_dir = os.path.abspath(os.path.expanduser(args.dir))
+        stamp = datetime.datetime.now().strftime("session_%Y%m%d_%H%M%S")
+        tag_parts = [p for p in (args.scene, args.tag) if p]
+        safe_tag = "".join(c for c in "_".join(tag_parts) if c.isalnum() or c in ("_", "-"))
+        self.session_name = f"{stamp}_{safe_tag}" if safe_tag else stamp
+        self.session_dir = os.path.join(base_dir, self.session_name)
+        self.path_dir = os.path.join(self.session_dir, "paths")
+        self.depth_dir = os.path.join(self.session_dir, "depth_raw")
+        for directory in (self.session_dir, self.path_dir):
             os.makedirs(directory, exist_ok=True)
+        if self.depth_enabled:
+            os.makedirs(self.depth_dir, exist_ok=True)
+        self._update_latest_link(base_dir)
 
-        self.tick_file = open(os.path.join(self.session_dir, "ticks.csv"), "w", newline="")
-        self.tick_writer = csv.writer(self.tick_file)
-        self.tick_writer.writerow(TICK_COLUMNS)
-        self.odom_file = open(os.path.join(self.session_dir, "odom.csv"), "w", newline="")
-        self.odom_writer = csv.writer(self.odom_file)
-        self.odom_writer.writerow(ODOM_COLUMNS)
+        self.trajectory_file = open(os.path.join(self.session_dir, "trajectory.csv"), "w", newline="", encoding="utf-8")
+        self.trajectory_writer = csv.writer(self.trajectory_file)
+        self.trajectory_writer.writerow(TRAJECTORY_COLUMNS)
+        self.depth_index_file = None
+        self.depth_index_writer = None
+        if self.depth_enabled:
+            self.depth_index_file = open(os.path.join(self.depth_dir, "index.csv"), "w", newline="", encoding="utf-8")
+            self.depth_index_writer = csv.writer(self.depth_index_file)
+            self.depth_index_writer.writerow(DEPTH_INDEX_COLUMNS)
 
-        self.started_mono = time.monotonic()
-        self.started_wall = time.time()
-        self.last_tick_mono = 0.0
-        self.last_full_mono = 0.0
-        self.tick_count = 0
-        self.full_count = 0
+        # ---------------------------------------------------------------- state
+        self.start_mono = time.monotonic()
+        self.start_wall = time.time()
+        self.frame_idx = 0
+        self.depth_index = 0
+        self.depth_bytes = 0
+        self.depth_budget = args.depth_budget_gb * (1024**3) if args.depth_budget_gb > 0 else 0.0
+        self.depth_budget_hit = False
+        self.last_depth_write = 0.0
 
-        self.odom = None  # dict with pose/twist/stamp/frame
-        self.cmd = (float("nan"),) * 3
-        self.status = ""
+        self.odom = None
+        self.cmd = (None, None, None)
+        self.raw_cmd = (None, None, None)
+        self.nav_state = ""
+        self.nav_state_msgs = ""
         self.motion_enabled = None
+        self.start_navi = None
+        self.goal = None
+        self.goal_rx_mono = None
+        self.goal_source = ""
+        self.imu = None
+        self.camera_info = None
+        self.latest_depth = None  # dict(file, stamp, width, height, encoding, step, rx_mono)
         self.path_index = -1
+        self.path_points = None
 
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
 
-        self.create_subscription(Image, args.depth_topic, self.on_depth, qos_profile_sensor_data)
-        self.create_subscription(Odometry, args.odom_topic, self.on_odom, 50)
+        # ---------------------------------------------------------------- subscribers
+        self.create_subscription(Odometry, "/lio/robo/odom", self.on_odom, 50)
         self.create_subscription(Twist, args.cmd_topic, self.on_cmd, 50)
+        if args.raw_cmd_topic:
+            self.create_subscription(Twist, args.raw_cmd_topic, self.on_raw_cmd, 50)
         self.create_subscription(Path, args.path_topic, self.on_path, 10)
         self.create_subscription(String, args.status_topic, self.on_status, 10)
         self.create_subscription(
             Bool,
-            args.motion_topic,
+            "/motion_enabled",
             self.on_motion,
             QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE),
         )
+        self.create_subscription(Bool, "/startNavi", self.on_start_navi, 10)
+        self.create_subscription(PoseStamped, args.goal_topic, self.on_goal_a, 10)
+        if args.goal_topic_alt and args.goal_topic_alt != args.goal_topic:
+            self.create_subscription(PoseStamped, args.goal_topic_alt, self.on_goal_b, 10)
+        if not args.no_imu and args.imu_topic:
+            self.create_subscription(Imu, args.imu_topic, self.on_imu, 50)
+        if self.depth_enabled:
+            self.create_subscription(Image, self.depth_topic, self.on_depth, qos_profile_sensor_data)
+            self.create_subscription(CameraInfo, self.info_topic, self.on_camera_info, 10)
+
+        self.create_timer(1.0 / max(args.rate, 1e-3), self.on_tick)
         self.create_timer(1.0, self.check_duration)
 
-        self.get_logger().info(f"[recorder] recording to {self.session_dir}")
+        self.dump_controller_params()
+        self.tf_snapshot = self.lookup_extrinsic()
+
+        self.get_logger().info(f"[recorder] session: {self.session_dir}")
         self.get_logger().info(
-            f"[recorder] depth={args.depth_topic} odom={args.odom_topic} path={args.path_topic} "
-            f"tick={args.control_frequency:.1f} Hz full_depth={args.full_depth_hz:.2f} Hz"
+            f"[recorder] rate={args.rate:.1f} Hz  "
+            + (
+                f"depth={self.depth_topic} @ {args.depth_hz:.2f} Hz (raw bytes, no processing)"
+                if self.depth_enabled
+                else "depth=off"
+            )
         )
+
+    # ------------------------------------------------------------------ setup helpers
+    def _update_latest_link(self, base_dir: str) -> None:
+        link = os.path.join(base_dir, "latest")
+        try:
+            if os.path.islink(link) or os.path.exists(link):
+                os.unlink(link)
+            os.symlink(self.session_name, link)
+        except OSError:
+            pass
+
+    def dump_controller_params(self) -> None:
+        if self.args.no_param_dump or not self.args.param_node:
+            return
+        try:
+            result = subprocess.run(
+                ["ros2", "param", "dump", self.args.param_node],
+                capture_output=True, text=True, timeout=8.0,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                with open(os.path.join(self.session_dir, "controller_params.yaml"), "w", encoding="utf-8") as handle:
+                    handle.write(result.stdout)
+        except Exception:  # noqa: BLE001 - optional traceability
+            pass
+
+    def lookup_extrinsic(self) -> dict:
+        snapshot = {}
+        for target in ("camera_link", "zed_camera_link"):
+            if target == "camera_link" and self.args.camera == "zed":
+                continue
+            if target == "zed_camera_link" and self.args.camera != "zed":
+                continue
+            try:
+                transform = self.tf_buffer.lookup_transform("base_link", target, Time())
+                t = transform.transform.translation
+                q = transform.transform.rotation
+                snapshot[target] = {"xyz": [t.x, t.y, t.z], "xyzw": [q.x, q.y, q.z, q.w]}
+            except Exception:  # noqa: BLE001
+                continue
+        return snapshot
 
     # ------------------------------------------------------------------ callbacks
     def on_odom(self, msg: Odometry) -> None:
         pose = msg.pose.pose
         twist = msg.twist.twist
         self.odom = {
-            "stamp": stamp_seconds(msg),
+            "stamp": float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9,
             "frame": msg.header.frame_id,
             "p": (pose.position.x, pose.position.y, pose.position.z),
             "q": (pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z),
             "v": (twist.linear.x, twist.linear.y, twist.linear.z),
             "w": (twist.angular.x, twist.angular.y, twist.angular.z),
         }
-        self.odom_writer.writerow(
-            [f"{time.monotonic():.6f}", f"{time.time():.6f}", f"{self.odom['stamp']:.9f}", msg.header.frame_id]
-            + [f"{x:.9f}" for x in (*self.odom["p"], *self.odom["q"], *self.odom["v"], *self.odom["w"])]
-        )
-        self.odom_file.flush()
 
     def on_cmd(self, msg: Twist) -> None:
         self.cmd = (msg.linear.x, msg.linear.y, msg.angular.z)
 
+    def on_raw_cmd(self, msg: Twist) -> None:
+        self.raw_cmd = (msg.linear.x, msg.linear.y, msg.angular.z)
+
     def on_status(self, msg: String) -> None:
-        self.status = msg.data
+        self.nav_state = msg.data
+        try:
+            parsed = json.loads(msg.data)
+            self.nav_state = str(parsed.get("state", ""))
+            msgs = parsed.get("msgs", "")
+            self.nav_state_msgs = "|".join(msgs) if isinstance(msgs, list) else str(msgs)
+        except Exception:  # noqa: BLE001 - keep the raw string
+            self.nav_state_msgs = ""
 
     def on_motion(self, msg: Bool) -> None:
         self.motion_enabled = bool(msg.data)
 
+    def on_start_navi(self, msg: Bool) -> None:
+        self.start_navi = bool(msg.data)
+
+    def on_goal_a(self, msg: PoseStamped) -> None:
+        self._store_goal(msg, self.args.goal_topic)
+
+    def on_goal_b(self, msg: PoseStamped) -> None:
+        self._store_goal(msg, self.args.goal_topic_alt)
+
+    def _store_goal(self, msg: PoseStamped, source: str) -> None:
+        pose = msg.pose
+        self.goal = {
+            "p": (pose.position.x, pose.position.y, pose.position.z),
+            "q": (pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z),
+        }
+        self.goal_rx_mono = time.monotonic()
+        self.goal_source = source
+
+    def on_imu(self, msg: Imu) -> None:
+        a = msg.linear_acceleration
+        g = msg.angular_velocity
+        self.imu = (a.x, a.y, a.z, g.x, g.y, g.z)
+
+    def on_camera_info(self, msg: CameraInfo) -> None:
+        if self.camera_info is not None:
+            return
+        self.camera_info = {
+            "width": msg.width, "height": msg.height, "frame_id": msg.header.frame_id,
+            "distortion_model": msg.distortion_model,
+            "k": list(msg.k), "d": list(msg.d),
+        }
+        with open(os.path.join(self.session_dir, "camera_info.json"), "w", encoding="utf-8") as handle:
+            json.dump(self.camera_info, handle, indent=2)
+
     def on_path(self, msg: Path) -> None:
-        points = np.array(
-            [[p.pose.position.x, p.pose.position.y, p.pose.position.z] for p in msg.poses],
-            dtype=np.float64,
-        ).reshape(-1, 3)
-        frame = (msg.header.frame_id or self.args.map_frame).strip()
-        world_from_source = self.lookup_transform(frame)
+        points = [[p.pose.position.x, p.pose.position.y, p.pose.position.z] for p in msg.poses]
+        frame = (msg.header.frame_id or "map").strip()
+        transform = None
+        if frame != "world":
+            try:
+                tf = self.tf_buffer.lookup_transform("world", frame, Time())
+                t, q = tf.transform.translation, tf.transform.rotation
+                transform = {
+                    "xyz": [t.x, t.y, t.z],
+                    "xyzw": [q.x, q.y, q.z, q.w],
+                }
+            except Exception:  # noqa: BLE001
+                transform = None
         index = self.path_index + 1
-        np.savez(
-            os.path.join(self.paths_dir, f"path_{index:03d}.npz"),
-            points=points,
-            frame=np.array(frame),
-            stamp=np.array(stamp_seconds(msg)),
-            t_mono=np.array(time.monotonic()),
-            world_from_frame=world_from_source if world_from_source is not None else np.zeros((4, 4)),
-            tf_ok=np.array(world_from_source is not None),
-        )
+        payload = {
+            "index": index,
+            "received_iso": datetime.datetime.now().isoformat(),
+            "received_mono": time.monotonic(),
+            "stamp": float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9,
+            "frame": frame,
+            "points": points,
+            "world_from_frame": transform,
+            "tf_ok": transform is not None,
+        }
+        with open(os.path.join(self.path_dir, f"path_{index:03d}.json"), "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
         self.path_index = index
+        self.path_points = points
         self.get_logger().info(f"[recorder] path_{index:03d}: {len(points)} points, frame='{frame}'")
 
     def on_depth(self, msg: Image) -> None:
+        """Write the ROS payload to disk untouched: no decode, no resize, no statistics."""
+        if not self.depth_enabled or self.depth_budget_hit:
+            return
         now = time.monotonic()
-        if now - self.last_tick_mono < 1.0 / max(self.args.control_frequency, 1e-3):
+        if now - self.last_depth_write < 1.0 / max(self.args.depth_hz, 1e-6):
             return
-        self.last_tick_mono = now
-
+        self.last_depth_write = now
+        name = f"depth_{self.depth_index:06d}.raw"
+        path = os.path.join(self.depth_dir, name)
         try:
-            depth_m = self.depth_to_metres(msg)
-        except Exception as exc:  # noqa: BLE001 - never kill the recorder on one bad frame
-            self.get_logger().error(f"[recorder] depth conversion failed: {exc}")
+            with open(path, "wb") as handle:
+                handle.write(bytes(msg.data))
+        except OSError as exc:
+            self.get_logger().error(f"[recorder] depth write failed: {exc}")
             return
-
-        processed = self.process(depth_m)
-        depth_name = f"depth_{self.tick_count:06d}.npy"
-        np.save(os.path.join(self.depth_dir, depth_name), processed.astype(np.float16))
-
-        if self.args.full_depth_hz > 0.0 and now - self.last_full_mono >= 1.0 / self.args.full_depth_hz:
-            self.last_full_mono = now
-            full_name = f"full_{self.full_count:06d}.png"
-            millimetres = np.clip(depth_m * 1000.0, 0.0, 65535.0).astype(np.uint16)
-            cv2.imwrite(os.path.join(self.full_dir, full_name), millimetres)
-            self.full_count += 1
-
-        odom = self.odom or {}
-        p = odom.get("p", (float("nan"),) * 3)
-        q = odom.get("q", (float("nan"),) * 4)
-        v = odom.get("v", (float("nan"),) * 3)
-        w = odom.get("w", (float("nan"),) * 3)
-        self.tick_writer.writerow(
-            [
-                f"{now:.6f}",
-                f"{time.time():.6f}",
-                f"{stamp_seconds(msg):.9f}",
-                depth_name,
-                f"{odom.get('stamp', float('nan')):.9f}",
-                *[f"{x:.9f}" for x in (*p, *q, *v, *w)],
-                *[f"{x:.6f}" for x in self.cmd],
-                self.status,
-                "" if self.motion_enabled is None else int(self.motion_enabled),
-                self.path_index,
-            ]
+        size = os.path.getsize(path)
+        self.depth_bytes += size
+        stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        self.depth_index_writer.writerow(
+            [self.depth_index, datetime.datetime.now().isoformat(), f"{time.time():.6f}", f"{stamp:.9f}",
+             name, msg.width, msg.height, msg.encoding, msg.step, size]
         )
-        self.tick_file.flush()
-        self.tick_count += 1
+        self.depth_index_file.flush()
+        self.latest_depth = {
+            "file": name, "stamp": stamp, "width": msg.width, "height": msg.height,
+            "encoding": msg.encoding, "step": msg.step, "rx_mono": now,
+        }
+        self.depth_index += 1
+        if self.depth_budget and self.depth_bytes >= self.depth_budget:
+            self.depth_budget_hit = True
+            self.get_logger().warn(
+                f"[recorder] depth budget {self.args.depth_budget_gb:.1f} GB reached; raw depth stopped "
+                "(parameters keep recording)"
+            )
 
-    # ------------------------------------------------------------------ helpers
-    def depth_to_metres(self, msg: Image) -> np.ndarray:
-        encoding = (msg.encoding or "").lower()
-        if encoding in ("16uc1", "mono16"):
-            array = np.frombuffer(msg.data, dtype=np.uint16).reshape(msg.height, msg.width).astype(np.float32)
-            return array / 1000.0
-        if encoding == "32fc1":
-            return np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.width).copy()
-        raise ValueError(f"unsupported depth encoding '{msg.encoding}'")
+    # ------------------------------------------------------------------ per-tick row
+    def on_tick(self) -> None:
+        self.frame_idx += 1
+        now_mono = time.monotonic()
+        odom = self.odom or {}
+        p = odom.get("p", (None, None, None))
+        q = odom.get("q", (None, None, None, None))
+        v = odom.get("v", (None, None, None))
+        w = odom.get("w", (None, None, None))
+        roll = pitch = yaw = None
+        if q[0] is not None:
+            roll, pitch, yaw = quat_to_rpy(*q)
+        speed = None
+        if v[0] is not None:
+            speed = math.hypot(v[0], v[1])
 
-    def process(self, depth_m: np.ndarray) -> np.ndarray:
-        """Same preprocessing as the node: metres, clipped to [min, max], invalid -> 0, 64x40."""
-        array = depth_m.astype(np.float32, copy=True)
-        finite = np.isfinite(array)
-        array[~finite | (array > self.args.max_depth) | (array < self.args.min_depth)] = 0.0
-        return cv2.resize(array, (64, 40), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+        goal = self.goal or {}
+        gp = goal.get("p", (None, None, None))
+        goal_yaw = None
+        if goal.get("q") is not None:
+            goal_yaw = quat_to_rpy(*goal["q"])[2]
+        goal_dist = None
+        if gp[0] is not None and p[0] is not None:
+            goal_dist = math.hypot(gp[0] - p[0], gp[1] - p[1])
+        goal_age = None
+        if self.goal_rx_mono is not None:
+            goal_age = (now_mono - self.goal_rx_mono) * 1000.0
 
-    def lookup_transform(self, source: str):
-        if not source or source == self.args.odom_frame:
-            return np.eye(4)
-        try:
-            transform = self.tf_buffer.lookup_transform(self.args.odom_frame, source, Time())
-        except Exception:  # noqa: BLE001 - TF may not be up yet
-            return None
-        translation = transform.transform.translation
-        rotation = transform.transform.rotation
-        matrix = np.eye(4)
-        matrix[:3, :3] = quat_to_matrix(rotation.w, rotation.x, rotation.y, rotation.z)
-        matrix[:3, 3] = [translation.x, translation.y, translation.z]
-        return matrix
+        path_length = None
+        path_dist_to_end = None
+        path_count = None
+        if self.path_points:
+            path_count = len(self.path_points)
+            path_length = 0.0
+            for a, b in zip(self.path_points[:-1], self.path_points[1:]):
+                path_length += math.dist(a, b)
+            if p[0] is not None:
+                path_dist_to_end = math.dist(self.path_points[-1], [p[0], p[1], p[2]])
+
+        imu = self.imu or (None,) * 6
+        depth = self.latest_depth or {}
+        depth_age = (now_mono - depth["rx_mono"]) * 1000.0 if depth else None
+
+        row = [
+            self.frame_idx,
+            datetime.datetime.now().isoformat(timespec="milliseconds"),
+            f"{time.time():.6f}",
+            fmt(p[0]), fmt(p[1]), fmt(p[2]), fmt(yaw), fmt(roll), fmt(pitch),
+            fmt(v[0]), fmt(v[1]), fmt(v[2]), fmt(w[0]), fmt(w[1]), fmt(w[2]), fmt(speed),
+            fmt(self.cmd[0]), fmt(self.cmd[1]), fmt(self.cmd[2]),
+            fmt(self.raw_cmd[0]), fmt(self.raw_cmd[1]), fmt(self.raw_cmd[2]),
+            self.nav_state, self.nav_state_msgs,
+            "" if self.motion_enabled is None else int(self.motion_enabled),
+            "" if self.start_navi is None else int(self.start_navi),
+            fmt(gp[0]), fmt(gp[1]), fmt(gp[2]), fmt(goal_yaw), fmt(goal_dist), fmt(goal_age), self.goal_source,
+            self.path_index, path_count, fmt(path_length), fmt(path_dist_to_end),
+            fmt(imu[0]), fmt(imu[1]), fmt(imu[2]), fmt(imu[3]), fmt(imu[4]), fmt(imu[5]),
+            "" if self.imu is None else 1,
+            depth.get("file", ""), fmt(depth.get("stamp")), fmt(depth_age),
+            depth.get("width", ""), depth.get("height", ""), depth.get("encoding", ""), depth.get("step", ""),
+        ]
+        self.trajectory_writer.writerow(row)
+        self.trajectory_file.flush()
 
     def check_duration(self) -> None:
-        if self.args.duration > 0.0 and time.monotonic() - self.started_mono >= self.args.duration:
+        if self.args.duration > 0.0 and time.monotonic() - self.start_mono >= self.args.duration:
             self.get_logger().info("[recorder] duration reached, stopping")
             rclpy.shutdown()
 
     def finish(self) -> None:
-        self.tick_file.close()
-        self.odom_file.close()
+        try:
+            self.trajectory_file.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if self.depth_index_file is not None:
+            try:
+                self.depth_index_file.close()
+            except Exception:  # noqa: BLE001
+                pass
         meta = {
-            "label": self.args.label,
-            "started": datetime.fromtimestamp(self.started_wall).isoformat(),
-            "finished": datetime.now().isoformat(),
-            "duration_s": time.monotonic() - self.started_mono,
-            "ticks": self.tick_count,
-            "full_depth_frames": self.full_count,
+            "schema_version": SCHEMA_VERSION,
+            "session": self.session_name,
+            "tag": self.args.tag,
+            "scene": self.args.scene,
+            "note": self.args.note,
+            "operator": self.args.operator or getpass.getuser(),
+            "started": datetime.datetime.fromtimestamp(self.start_wall).isoformat(),
+            "finished": datetime.datetime.now().isoformat(),
+            "duration_s": time.monotonic() - self.start_mono,
+            "frames": self.frame_idx,
             "paths": self.path_index + 1,
+            "depth_frames": self.depth_index,
+            "depth_bytes": self.depth_bytes,
+            "depth_budget_hit": self.depth_budget_hit,
             "args": vars(self.args),
-            "tick_columns": TICK_COLUMNS,
-            "odom_columns": ODOM_COLUMNS,
-            "notes": [
-                "twist columns are as published by /odom (Super-LIO: odom/world frame)",
-                "depth_*.npy is the node's 64x40 float16 input (metres, invalid=0)",
-                "paths/path_*.npz holds the raw points plus world<-frame at receipt",
-            ],
+            "topics": {
+                "odom": "/lio/robo/odom",
+                "cmd": self.args.cmd_topic,
+                "raw_cmd": self.args.raw_cmd_topic,
+                "path": self.args.path_topic,
+                "status": self.args.status_topic,
+                "goal": self.args.goal_topic,
+                "goal_alt": self.args.goal_topic_alt,
+                "depth": self.depth_topic if self.depth_enabled else "",
+                "camera_info": self.info_topic if self.depth_enabled else "",
+                "imu": "" if self.args.no_imu else self.args.imu_topic,
+            },
+            "deployment_depth_bounds": {"min_depth": self.args.min_depth, "max_depth": self.args.max_depth},
+            "camera_info": self.camera_info,
+            "tf_base_to_camera": self.tf_snapshot,
             "policy_meta": self.read_policy_meta(),
+            "notes": [
+                "trajectory.csv: odom twist is as published (Super-LIO: odom/world frame)",
+                "depth_raw/*.raw is Image.data verbatim; index.csv gives width/height/encoding/step",
+                "no image processing was done on the robot",
+            ],
         }
-        with open(os.path.join(self.session_dir, "meta.json"), "w") as handle:
+        with open(os.path.join(self.session_dir, "session_meta.json"), "w", encoding="utf-8") as handle:
             json.dump(meta, handle, indent=2)
         self.get_logger().info(
-            f"[recorder] done: {self.tick_count} ticks, {self.path_index + 1} paths, "
-            f"{self.full_count} full frames -> {self.session_dir}"
+            f"[recorder] done: {self.frame_idx} rows, {self.path_index + 1} paths, "
+            f"{self.depth_index} depth frames ({self.depth_bytes / 1024**2:.0f} MB) -> {self.session_dir}"
         )
 
     def read_policy_meta(self):
@@ -335,9 +565,9 @@ class SessionRecorder(Node):
             path = os.path.join(
                 get_package_share_directory("rl_nav_controller"), "deployment_policies", "policy_meta.json"
             )
-            with open(path) as handle:
+            with open(path, encoding="utf-8") as handle:
                 return json.load(handle)
-        except Exception:  # noqa: BLE001 - optional, the session is still useful
+        except Exception:  # noqa: BLE001
             return None
 
 
