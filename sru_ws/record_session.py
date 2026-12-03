@@ -9,7 +9,7 @@ side index, and nothing is decoded, resized, colormapped or percentile'd here. T
 near zero; all preprocessing (64x40, min/max clipping, depth stats) is done offline with the
 exact deployment parameters recorded in ``session_meta.json``.
 
-Output (under ``--dir``, default ``~/door_diagnostics``)::
+Output (under ``--dir``, default ``~/nav_logs``)::
 
     session_YYYYmmdd_HHMMSS_<tag>/
         trajectory.csv      one row per tick at --rate (default 5 Hz)
@@ -100,7 +100,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("tag", nargs="?", default="", help="session tag, e.g. stairs_down_run1")
     parser.add_argument("--rate", "-r", type=float, default=5.0, help="trajectory rows per second (default 5)")
-    parser.add_argument("--dir", "-d", default="~/door_diagnostics", help="storage root (default ~/door_diagnostics)")
+    parser.add_argument("--dir", "-d", default="~/nav_logs", help="storage root (default ~/nav_logs)")
     parser.add_argument("--scene", default="", help="scene id, e.g. S3_door")
     parser.add_argument("--note", default="", help="free-form note")
     parser.add_argument("--operator", default="", help="operator name (default: login user)")
