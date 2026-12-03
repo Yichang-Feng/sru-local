@@ -44,10 +44,6 @@ rl_nav_controller:
     blocked_timeout: 4.0
     blocked_min_progress: 0.1
     blocked_speed: 0.1
-    off_path_limit: 1.6
-    off_path_timeout: 2.0
-    # 单段超时（秒，0 = 关闭）。sru-local 没有这个看门狗：mission 级超时应由上层任务管理器负责。
-    segment_timeout: 0.0
     goal_radius: 0.8
     goal_speed: 0.25
     goal_dwell_steps: 8

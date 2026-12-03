@@ -173,13 +173,6 @@ class PathAwareController(Node):
         self.blocked_timeout = float(self.declare_parameter("blocked_timeout", 4.0).value)
         self.blocked_min_progress = float(self.declare_parameter("blocked_min_progress", 0.1).value)
         self.blocked_speed = float(self.declare_parameter("blocked_speed", 0.1).value)
-        self.off_path_limit = float(self.declare_parameter("off_path_limit", 1.6).value)
-        self.off_path_timeout = float(self.declare_parameter("off_path_timeout", 2.0).value)
-        # Optional mission-level timeout. sru-local has no equivalent: its upper layer owns the
-        # mission clock. Kept off by default (0 = disabled) so a slow segment can never produce a
-        # spurious verdict here; set > 0 to enable (seconds since the path arrived, excluding
-        # pauses -- A / resume re-arm it).
-        self.segment_timeout = float(self.declare_parameter("segment_timeout", 0.0).value)
 
         self.goal_radius = float(self.declare_parameter("goal_radius", 0.8).value)
         self.goal_speed = float(self.declare_parameter("goal_speed", 0.25).value)
@@ -238,25 +231,18 @@ class PathAwareController(Node):
         self.depth_image = None
         self.last_depth_time = None
         self.last_control_time = 0.0
-        self._first_depth_logged = False
-        self._first_cmd_logged = False
-        self._depth_stats_logged = False
-        self._last_depth_stats = 0.0
 
         self.raw_path_w = None  # planner points in world, terrain-surface z
         self.segment_goal_w = None
         self.goal_override_w = None
-        self.segment_start_time = None
         self.segment_id = 0
 
         self.goal_dwell_count = 0
         self.blocked_ref_time = time.monotonic()
         self.blocked_ref_progress = 0.0
-        self.off_path_since = None
         self.last_action = np.zeros(3, dtype=np.float64)
         self.prev_cmd = np.zeros(3, dtype=np.float64)
         self._start_navi_sent = False
-        self._diag_pending = False
         self._goal_reached_time = None
         self._tf_buffer = None
         self._tf_listener = None
@@ -290,15 +276,6 @@ class PathAwareController(Node):
         self.get_logger().info(
             f"[PathAware] ready: policy={self._policy_name}, encoder={self._encoder_name}, "
             f"{self.control_frequency:.1f} Hz, obs={OBS_DIM}"
-        )
-        self.get_logger().info(
-            f"[PathAware] height: planner +{self.planner_path_z_offset:.2f} m, "
-            f"obs path +{self.path_z_offset:.2f} m (adding {self._extra_path_z:+.2f}), "
-            f"obs goal +{self.goal_z_offset:.2f} m (adding {self._extra_goal_z:+.2f})"
-        )
-        self.get_logger().info(
-            f"[PathAware] odom twist frame: {self.odom_twist_frame}"
-            + ("" if self.odom_twist_is_body else " -> rotated into base")
         )
 
     # ------------------------------------------------------------------ model helpers
@@ -443,7 +420,6 @@ class PathAwareController(Node):
         self.raw_path_w = points
         self.segment_goal_w = new_goal
         self.goal_override_w = None
-        self.segment_start_time = time.monotonic()
         if is_new_segment:
             self.segment_id += 1
             self._reset_segment_state()
@@ -501,7 +477,6 @@ class PathAwareController(Node):
                 if self.path_builder.has_path:
                     self._realign_tracker()
                     self._reset_progress_watchdogs()
-                    self.segment_start_time = time.monotonic()
                     self.set_state(NavState.RUNNING, reason=f"/mission/control '{cmd}' (resumed)")
                 else:
                     self.set_state(NavState.IDLE, reason="resume with no latched path")
@@ -556,14 +531,12 @@ class PathAwareController(Node):
                 self._realign_tracker()
                 self.goal_reached_latched = False
                 self._reset_progress_watchdogs()
-                self.segment_start_time = time.monotonic()
                 self.set_state(NavState.RUNNING, reason="motion enabled: resumed retained path")
             else:
                 self.set_state(NavState.IDLE, reason="motion enabled with no path")
         elif self.state == NavState.RUNNING and self.path_builder.has_path:
             self._realign_tracker()
             self._reset_progress_watchdogs()
-            self.segment_start_time = time.monotonic()
             self.get_logger().info(
                 "[PathAware] motion enabled (A): RUNNING, stall watchdog re-armed"
             )
@@ -595,13 +568,6 @@ class PathAwareController(Node):
         except Exception as exc:
             self.get_logger().error(f"[PathAware] depth conversion failed: {exc}")
             return
-        if not self._first_depth_logged:
-            self.get_logger().info(
-                f"[PathAware] first depth frame on {self.depth_topic}: "
-                f"encoding={getattr(msg, 'encoding', '?')}, {msg.height}x{msg.width}"
-            )
-            self._first_depth_logged = True
-
         now = time.monotonic()
         if now - self.last_control_time < 1.0 / self.control_frequency:
             return
@@ -645,18 +611,6 @@ class PathAwareController(Node):
 
         # Goal dwell: 8 consecutive steps inside 0.8 m and slower than 0.25 m/s (training's rule).
         dist_goal = float(np.linalg.norm((self.robot_pos_w - goal_w)[:2]))
-        if self._diag_pending:
-            # One line per segment: the three numbers that tell a bad observation from a bad
-            # chassis. `z(base)` should hover around +0.1..+0.2 m on flat ground (path lifted
-            # 0.5 m above the terrain, base_link ~0.35 m up); ~+0.6 m means the planner's lift was
-            # applied twice.
-            self._diag_pending = False
-            dz = self.path_builder.geometry.points_w[:, 2] - self.robot_pos_w[2]
-            self.get_logger().info(
-                f"[PathAware] path diag: {self.path_builder.geometry.length:.1f} m coarse, "
-                f"z(base) {dz.min():+.2f}..{dz.max():+.2f} m, s_track={step.s_track:.2f} m, "
-                f"d_path={step.distance_to_path:.2f} m, goal={dist_goal:.2f} m"
-            )
         if dist_goal <= self.goal_radius and speed < self.goal_speed:
             self.goal_dwell_count += 1
         else:
@@ -702,30 +656,16 @@ class PathAwareController(Node):
                 f"s_track={step.s_track:.2f} d_path={step.distance_to_path:.2f}",
                 throttle_duration_sec=1.0,
             )
-        if not self._first_cmd_logged:
-            self.get_logger().info(
-                f"[PathAware] first cmd_vel: vx={self.prev_cmd[0]:.3f} "
-                f"vy={self.prev_cmd[1]:.3f} wz={self.prev_cmd[2]:.3f}"
-            )
-            self._first_cmd_logged = True
 
     def _check_watchdogs(self, now: float, step, speed: float) -> bool:
-        """Return False only when this tick must not drive the robot.
+        """The stall detector from ``~/sru-local`` -- the only motion watchdog this node has.
 
-        Mirrors ``~/sru-local``: with ``report_failure=false`` a watchdog is a *log*, not a stop.
-        The old node kept publishing commands so the policy could still steer out of a slow patch;
-        braking on every tick here turned "slow near an obstacle" into "permanently stopped".
+        ``BlockedDetector.update``: the window is cleared when progress along the path reaches
+        ``blocked_min_progress`` **or** the robot is still moving at ``blocked_speed``; only a
+        genuine standstill accumulates. With ``report_failure=false`` a verdict is a log, not a
+        stop (the old node kept commanding so the policy could still steer out of a slow patch);
+        with ``report_failure=true`` it brakes and reports ``failed``.
         """
-        if (
-            self.segment_timeout > 0.0
-            and self.segment_start_time is not None
-            and now - self.segment_start_time > self.segment_timeout
-        ):
-            if not self._fail_or_log("segment_timeout", "segment timeout"):
-                return False
-
-        # The old `BlockedDetector` clears its window when the robot makes progress *or* is still
-        # moving faster than the threshold; only a genuine standstill can accumulate.
         if (
             abs(step.s_track - self.blocked_ref_progress) > self.blocked_min_progress
             or speed >= self.blocked_speed
@@ -735,16 +675,6 @@ class PathAwareController(Node):
         elif now - self.blocked_ref_time > self.blocked_timeout:
             if not self._fail_or_log("blocked", "no progress along the path"):
                 return False
-
-        if step.distance_to_path > self.off_path_limit:
-            if self.off_path_since is None:
-                self.off_path_since = now
-            elif now - self.off_path_since > self.off_path_timeout:
-                self.off_path_since = None  # report once per window, not every tick
-                if not self._fail_or_log("off_path", f"distance to path {step.distance_to_path:.2f} m"):
-                    return False
-        else:
-            self.off_path_since = None
         return True
 
     # ------------------------------------------------------------------ segment lifecycle
@@ -755,13 +685,11 @@ class PathAwareController(Node):
         self.last_action = np.zeros(3, dtype=np.float64)
         self.prev_cmd = np.zeros(3, dtype=np.float64)
         self.goal_dwell_count = 0
-        self._diag_pending = True
         self._reset_progress_watchdogs()
 
     def _reset_progress_watchdogs(self) -> None:
         self.blocked_ref_time = time.monotonic()
         self.blocked_ref_progress = self.path_builder.s_track if self.path_builder.has_path else 0.0
-        self.off_path_since = None
         self.goal_dwell_count = 0
 
     def _finish_segment(self, reason: str) -> None:
@@ -939,8 +867,6 @@ class PathAwareController(Node):
         else:
             array = array.astype(np.float32)
 
-        self._log_depth_stats(array)
-
         finite = np.isfinite(array)
         far = ~finite | (array > self.max_depth)
         near = finite & (array < self.min_depth)
@@ -948,47 +874,6 @@ class PathAwareController(Node):
         array[near] = self.invalid_depth_value
         resized = cv2.resize(array, (64, 40), interpolation=cv2.INTER_LINEAR)
         return resized[np.newaxis, np.newaxis, :, :].astype(np.float32)
-
-    def _log_depth_stats(self, array: np.ndarray) -> None:
-        """Report what the camera actually delivers (first frames, then 2 s at a time in debug).
-
-        On a flat straight path v1.6 barely reads the depth image (the path and the 2 m local
-        block carry the motion), but stairs, doorways and obstacles depend on it, and the image
-        only means what it did in training if the camera geometry matches (64x40, ~106x79 deg,
-        20 deg down, 0.78 m above the floor). `top`/`bottom` row means catch an upside-down mount
-        (training sees sky ~0 at the top and floor ~0.7-1.0 m at the bottom).
-        """
-        now = time.monotonic()
-        if self._depth_stats_logged and not (
-            self.debug_log and now - self._last_depth_stats > 2.0
-        ):
-            return
-        self._depth_stats_logged = True
-        self._last_depth_stats = now
-
-        finite = np.isfinite(array)
-        zero = float(np.mean(array == 0.0))
-        near = float(np.mean(finite & (array < self.min_depth)))
-        far = float(np.mean(finite & (array > self.max_depth)))
-        valid = finite & (array >= self.min_depth) & (array <= self.max_depth)
-        frac = float(np.mean(valid))
-        values = array[valid]
-        median = float(np.median(values)) if values.size else -1.0
-        rows = max(1, array.shape[0] // 5)
-        top = float(np.mean(array[:rows]))
-        bottom = float(np.mean(array[-rows:]))
-        message = (
-            f"[PathAware] depth stats {array.shape[1]}x{array.shape[0]}: valid={frac:.1%} "
-            f"zero={zero:.1%} near={near:.1%} far={far:.1%} median={median:.2f} m "
-            f"top={top:.2f} bottom={bottom:.2f}"
-        )
-        if frac < 0.05:
-            self.get_logger().warn(
-                message + " -- almost no usable depth; check the camera "
-                "(training: floor visible in the lower half, 0 in the sky)"
-            )
-        else:
-            self.get_logger().info(message)
 
     def _depth_embedding(self, depth: np.ndarray) -> np.ndarray:
         features = self.depth_session.run(None, {self._depth_input: depth})[0]
