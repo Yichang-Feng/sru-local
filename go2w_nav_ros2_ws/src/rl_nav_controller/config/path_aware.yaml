@@ -50,6 +50,16 @@ rl_nav_controller:
     action_alpha_vx: 0.1
     action_alpha_vy: 0.5
     action_alpha_wz: 0.5
+    # 输出死区：到点后策略仍会给几 cm/s 的小速度，底盘会前后晃、goal dwell 永远凑不满 8 步。
+    # 任一分量低于阈值就发 0，直到超过 cmd_deadband_exit 倍阈值才放行（滞环）。0 = 关闭该轴。
+    # 只在离目标 cmd_deadband_radius 以内生效（<=0 = 全程生效），正常沿路径行驶不受影响。
+    # 用 tools/analyze_cmd.py 从采集数据里选阈值。
+    cmd_deadband_v: 0.08
+    cmd_deadband_w: 0.08
+    cmd_deadband_exit: 2.0
+    cmd_deadband_radius: 1.0
+    # 低通之前（tanh*scale）的策略指令，给 record_session.py 当 raw_cmd 录；留空不发布
+    policy_cmd_topic: /path_aware/policy_cmd
     auto_unlock_bridge: true
     # 每秒打印一行 cmd / 里程计速度 / s_track / d_path，上车调参时打开
     debug_log: false

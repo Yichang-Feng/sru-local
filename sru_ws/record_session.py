@@ -24,6 +24,10 @@ Output (under ``--dir``, default ``~/nav_logs``)::
 Depth is throttled (``--depth-hz``, default 1.0) and capped (``--depth-budget-gb``, default 2.0);
 a 848x480 16UC1 frame is ~814 KB, so 1 Hz is ~0.8 MB/s and 2 GB is about 40 minutes.
 
+``raw_cmd_*`` in trajectory.csv is the pre-low-pass policy command from
+``/path_aware/policy_cmd`` (published by the path-aware node); pass ``--raw-cmd-topic ""`` to
+skip it. ``tools/analyze_cmd.py`` uses it to pick ``cmd_deadband_v`` / ``cmd_deadband_w``.
+
 Usage on the robot (after sourcing ROS)::
 
     python3 record_session.py stairs_down
@@ -55,7 +59,7 @@ from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, Imu
 from std_msgs.msg import Bool, String
 
-SCHEMA_VERSION = "3.0"
+SCHEMA_VERSION = "3.1"
 
 CAMERA_DEFAULTS = {
     "realsense": {
@@ -113,7 +117,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--goal-topic", default="/goal_3d", help="goal used by the global planner")
     parser.add_argument("--goal-topic-alt", default="/goal_pose", help="optional second goal topic (tagged in goal_source)")
     parser.add_argument("--cmd-topic", default="/cmd_vel")
-    parser.add_argument("--raw-cmd-topic", default="/path_manager/path_manager_ros/nav_vel")
+    parser.add_argument("--raw-cmd-topic", default="/path_aware/policy_cmd",
+                        help="pre-low-pass policy command (published by rl_nav_controller_pathaware); "
+                             "empty string disables")
     parser.add_argument("--imu-topic", default="/livox/imu")
     parser.add_argument("--no-imu", action="store_true")
     parser.add_argument("--no-depth", action="store_true", help="parameters only, no raw depth")
@@ -157,6 +163,20 @@ def fmt(value) -> str:
             return ""
         return f"{value:.9f}"
     return str(value)
+
+
+def transform_to_world(transform, point):
+    """Map one point with a stored ``{xyz, xyzw}`` world<-frame transform (xyzw order)."""
+    if transform is None:
+        return tuple(point)
+    x, y, z, w = transform["xyzw"]
+    r = quat_to_matrix(w, x, y, z)
+    tx, ty, tz = transform["xyz"]
+    return (
+        r[0][0] * point[0] + r[0][1] * point[1] + r[0][2] * point[2] + tx,
+        r[1][0] * point[0] + r[1][1] * point[1] + r[1][2] * point[2] + ty,
+        r[2][0] * point[0] + r[2][1] * point[1] + r[2][2] * point[2] + tz,
+    )
 
 
 class SessionRecorder(Node):
@@ -218,6 +238,8 @@ class SessionRecorder(Node):
         self.latest_depth = None  # dict(file, stamp, width, height, encoding, step, rx_mono)
         self.path_index = -1
         self.path_points = None
+        self.path_end_w = None
+        self._goal_tf_warned = False
 
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
@@ -344,9 +366,30 @@ class SessionRecorder(Node):
 
     def _store_goal(self, msg: PoseStamped, source: str) -> None:
         pose = msg.pose
+        frame = (msg.header.frame_id or "").strip()
+        point = (pose.position.x, pose.position.y, pose.position.z)
+        # `/goal_3d` usually arrives in `map` while odometry is in `world`; without this the
+        # goal_dist column is off by the map->world offset (was ~6 m in the 2026-12-03 sessions).
+        transform = None
+        p_w = point
+        if frame and frame not in ("world", "odom"):
+            try:
+                tf = self.tf_buffer.lookup_transform("world", frame, Time())
+                t, q = tf.transform.translation, tf.transform.rotation
+                transform = {"xyz": [t.x, t.y, t.z], "xyzw": [q.x, q.y, q.z, q.w]}
+                p_w = transform_to_world(transform, point)
+            except Exception:  # noqa: BLE001
+                p_w = None
+                if not self._goal_tf_warned:
+                    self._goal_tf_warned = True
+                    self.get_logger().warn(
+                        f"[recorder] no TF world<-'{frame}' for the goal; goal_dist will be empty"
+                    )
         self.goal = {
-            "p": (pose.position.x, pose.position.y, pose.position.z),
+            "p": point,
+            "p_w": p_w,
             "q": (pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z),
+            "frame": frame,
         }
         self.goal_rx_mono = time.monotonic()
         self.goal_source = source
@@ -396,6 +439,12 @@ class SessionRecorder(Node):
             json.dump(payload, handle)
         self.path_index = index
         self.path_points = points
+        # End point in the odom/world frame, so `path_dist_to_end` can be compared with the
+        # odometry pose (the raw points are in whatever frame the planner published).
+        if points and (frame in ("world", "odom") or transform is not None):
+            self.path_end_w = transform_to_world(transform, points[-1])
+        else:
+            self.path_end_w = None
         self.get_logger().info(f"[recorder] path_{index:03d}: {len(points)} points, frame='{frame}'")
 
     def on_depth(self, msg: Image) -> None:
@@ -452,12 +501,13 @@ class SessionRecorder(Node):
 
         goal = self.goal or {}
         gp = goal.get("p", (None, None, None))
+        gp_w = goal.get("p_w", (None, None, None))
         goal_yaw = None
         if goal.get("q") is not None:
             goal_yaw = quat_to_rpy(*goal["q"])[2]
         goal_dist = None
-        if gp[0] is not None and p[0] is not None:
-            goal_dist = math.hypot(gp[0] - p[0], gp[1] - p[1])
+        if gp_w[0] is not None and p[0] is not None:
+            goal_dist = math.hypot(gp_w[0] - p[0], gp_w[1] - p[1])
         goal_age = None
         if self.goal_rx_mono is not None:
             goal_age = (now_mono - self.goal_rx_mono) * 1000.0
@@ -470,8 +520,8 @@ class SessionRecorder(Node):
             path_length = 0.0
             for a, b in zip(self.path_points[:-1], self.path_points[1:]):
                 path_length += math.dist(a, b)
-            if p[0] is not None:
-                path_dist_to_end = math.dist(self.path_points[-1], [p[0], p[1], p[2]])
+            if p[0] is not None and self.path_end_w is not None:
+                path_dist_to_end = math.dist(self.path_end_w, [p[0], p[1], p[2]])
 
         imu = self.imu or (None,) * 6
         depth = self.latest_depth or {}
@@ -547,6 +597,8 @@ class SessionRecorder(Node):
             "policy_meta": self.read_policy_meta(),
             "notes": [
                 "trajectory.csv: odom twist is as published (Super-LIO: odom/world frame)",
+                "goal_dist / path_dist_to_end are 2D/3D distances in the odom (world) frame",
+                "raw_cmd is the pre-low-pass policy command from /path_aware/policy_cmd",
                 "depth_raw/*.raw is Image.data verbatim; index.csv gives width/height/encoding/step",
                 "no image processing was done on the robot",
             ],

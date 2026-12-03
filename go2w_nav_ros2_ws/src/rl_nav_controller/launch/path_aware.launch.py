@@ -68,6 +68,11 @@ def generate_launch_description() -> LaunchDescription:
         _arg("action_alpha_vx", "0.1", "指令低通系数 vx（训练 alpha∈[0.1,0.6]）"),
         _arg("action_alpha_vy", "0.5", "指令低通系数 vy"),
         _arg("action_alpha_wz", "0.5", "指令低通系数 wz"),
+        _arg("cmd_deadband_v", "0.08", "输出死区 vx/vy (m/s)，0 = 关闭"),
+        _arg("cmd_deadband_w", "0.08", "输出死区 wz (rad/s)，0 = 关闭"),
+        _arg("cmd_deadband_exit", "2.0", "死区滞环放行倍数（超过 阈值x它 才重新放行）"),
+        _arg("cmd_deadband_radius", "1.0", "只在离目标这么近时启用死区 (m)；<=0 全程启用"),
+        _arg("policy_cmd_topic", "/path_aware/policy_cmd", "低通前策略指令话题；空串 = 不发布"),
         _arg("auto_unlock_bridge", "true", "首次收到里程计后置 /startNavi=True；退出时置 False"),
         _arg("debug_log", "false", "每秒打印 cmd / 速度 / s_track / d_path"),
     ]
@@ -113,6 +118,11 @@ def generate_launch_description() -> LaunchDescription:
                 "action_alpha_vx": LaunchConfiguration("action_alpha_vx"),
                 "action_alpha_vy": LaunchConfiguration("action_alpha_vy"),
                 "action_alpha_wz": LaunchConfiguration("action_alpha_wz"),
+                "cmd_deadband_v": LaunchConfiguration("cmd_deadband_v"),
+                "cmd_deadband_w": LaunchConfiguration("cmd_deadband_w"),
+                "cmd_deadband_exit": LaunchConfiguration("cmd_deadband_exit"),
+                "cmd_deadband_radius": LaunchConfiguration("cmd_deadband_radius"),
+                "policy_cmd_topic": LaunchConfiguration("policy_cmd_topic"),
                 "auto_unlock_bridge": LaunchConfiguration("auto_unlock_bridge"),
                 "debug_log": LaunchConfiguration("debug_log"),
             }

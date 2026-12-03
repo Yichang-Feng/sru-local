@@ -181,6 +181,24 @@ class PathAwareController(Node):
         self.alpha_vx = float(self.declare_parameter("action_alpha_vx", 0.1).value)
         self.alpha_vy = float(self.declare_parameter("action_alpha_vy", 0.5).value)
         self.alpha_wz = float(self.declare_parameter("action_alpha_wz", 0.5).value)
+
+        # Output deadband, active only within `cmd_deadband_radius` of the goal. Near the goal the
+        # policy keeps emitting a few cm/s (it was trained with the episode ending there, never
+        # with "hold station"); the chassis turns that into a visible forward/back rock and the goal
+        # dwell never completes. Any axis below `cmd_deadband_*` is published as 0 until it exceeds
+        # `cmd_deadband_exit` times the threshold again (hysteresis), and the low-pass state is
+        # zeroed with it so resuming starts from rest. 0 disables the axis.
+        self.cmd_deadband_v = max(0.0, float(self.declare_parameter("cmd_deadband_v", 0.08).value))
+        self.cmd_deadband_w = max(0.0, float(self.declare_parameter("cmd_deadband_w", 0.08).value))
+        self.cmd_deadband_exit = max(1.0, float(self.declare_parameter("cmd_deadband_exit", 2.0).value))
+        # Only inside this radius around the goal, so normal path following is untouched.
+        # <= 0 applies the deadband everywhere.
+        self.cmd_deadband_radius = float(self.declare_parameter("cmd_deadband_radius", 1.0).value)
+        # Pre-low-pass policy command, for `tools/record_session.py` (empty string = don't publish).
+        self.policy_cmd_topic = str(
+            self.declare_parameter("policy_cmd_topic", "/path_aware/policy_cmd").value
+        ).strip()
+
         self.auto_unlock_bridge = _as_bool(self.declare_parameter("auto_unlock_bridge", True).value)
         self.debug_log = _as_bool(self.declare_parameter("debug_log", False).value)
 
@@ -242,6 +260,7 @@ class PathAwareController(Node):
         self.blocked_ref_progress = 0.0
         self.last_action = np.zeros(3, dtype=np.float64)
         self.prev_cmd = np.zeros(3, dtype=np.float64)
+        self._deadband_on = np.zeros(3, dtype=bool)
         self._start_navi_sent = False
         self._goal_reached_time = None
         self._tf_buffer = None
@@ -252,6 +271,9 @@ class PathAwareController(Node):
         # ---------------------------------------------------------------- ROS I/O
         self.bridge = CvBridge()
         self.cmd_vel_pub = self.create_publisher(Twist, self.cmd_vel_topic, 10)
+        self.policy_cmd_pub = (
+            self.create_publisher(Twist, self.policy_cmd_topic, 10) if self.policy_cmd_topic else None
+        )
         self.status_pub = self.create_publisher(String, self.status_topic, 10)
         self.start_navi_pub = self.create_publisher(Bool, self.start_navi_topic, 10)
 
@@ -646,8 +668,14 @@ class PathAwareController(Node):
         self.last_action = raw_action
 
         cmd = np.tanh(raw_action) * ACTION_SCALE
+        if self.policy_cmd_pub is not None:
+            self.policy_cmd_pub.publish(_make_twist(cmd))
         alpha = np.array([self.alpha_vx, self.alpha_vy, self.alpha_wz], dtype=np.float64)
         self.prev_cmd = alpha * self.prev_cmd + (1.0 - alpha) * cmd
+        if self.cmd_deadband_radius <= 0.0 or dist_goal <= self.cmd_deadband_radius:
+            self.prev_cmd = self._apply_deadband(self.prev_cmd)
+        else:
+            self._deadband_on[:] = False
         self._publish_cmd(self.prev_cmd)
         if self.debug_log:
             self.get_logger().info(
@@ -684,6 +712,7 @@ class PathAwareController(Node):
         self._c = np.zeros_like(self._c)
         self.last_action = np.zeros(3, dtype=np.float64)
         self.prev_cmd = np.zeros(3, dtype=np.float64)
+        self._deadband_on[:] = False
         self.goal_dwell_count = 0
         self._reset_progress_watchdogs()
 
@@ -879,12 +908,33 @@ class PathAwareController(Node):
         features = self.depth_session.run(None, {self._depth_input: depth})[0]
         return np.asarray(features, dtype=np.float64).reshape(-1)
 
+    def _apply_deadband(self, cmd: np.ndarray) -> np.ndarray:
+        """Zero any axis whose command is inside the deadband, with hysteresis.
+
+        ``cmd_deadband_exit`` (>=1) is how far above the threshold an axis has to go before it is
+        allowed through again, so a command hovering on the boundary cannot chatter. The caller
+        stores the result in ``prev_cmd``, which also resets the low-pass state for a held axis.
+        """
+        limits = np.array(
+            [self.cmd_deadband_v, self.cmd_deadband_v, self.cmd_deadband_w], dtype=np.float64
+        )
+        out = np.asarray(cmd, dtype=np.float64).copy()
+        for i in range(3):
+            limit = limits[i]
+            if limit <= 0.0:
+                self._deadband_on[i] = False
+                continue
+            if self._deadband_on[i]:
+                if abs(out[i]) > limit * self.cmd_deadband_exit:
+                    self._deadband_on[i] = False
+            elif abs(out[i]) < limit:
+                self._deadband_on[i] = True
+            if self._deadband_on[i]:
+                out[i] = 0.0
+        return out
+
     def _publish_cmd(self, cmd: np.ndarray) -> None:
-        twist = Twist()
-        twist.linear.x = float(cmd[0])
-        twist.linear.y = float(cmd[1])
-        twist.angular.z = float(cmd[2])
-        self.cmd_vel_pub.publish(twist)
+        self.cmd_vel_pub.publish(_make_twist(cmd))
 
     def brake(self) -> None:
         self.prev_cmd = np.zeros(3, dtype=np.float64)
@@ -899,6 +949,14 @@ class PathAwareController(Node):
 
 def _quat_conj(q: np.ndarray) -> np.ndarray:
     return np.array([q[0], -q[1], -q[2], -q[3]], dtype=np.float64)
+
+
+def _make_twist(cmd: np.ndarray) -> Twist:
+    twist = Twist()
+    twist.linear.x = float(cmd[0])
+    twist.linear.y = float(cmd[1])
+    twist.angular.z = float(cmd[2])
+    return twist
 
 
 def _rotate(points: np.ndarray, quat: np.ndarray) -> np.ndarray:
