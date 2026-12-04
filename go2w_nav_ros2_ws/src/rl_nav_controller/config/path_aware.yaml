@@ -44,20 +44,22 @@ rl_nav_controller:
     blocked_timeout: 4.0
     blocked_min_progress: 0.1
     blocked_speed: 0.1
-    goal_radius: 0.8
-    goal_speed: 0.25
-    goal_dwell_steps: 8
+    # 到点判据与 sru-local main 一致：机器人到路径终点的 2D 距离 ≤ 该值就刹停并上报 goal_reached，
+    # 没有速度门槛，也没有连续步数。sru-local 的 launch 与 start_*.sh 都跑 0.45 m（代码兜底 0.20）。
+    segment_arrive_threshold: 0.45
     action_alpha_vx: 0.1
     action_alpha_vy: 0.5
     action_alpha_wz: 0.5
-    # 输出死区：到点后策略仍会给几 cm/s 的小速度，底盘会前后晃、goal dwell 永远凑不满 8 步。
+    # 输出死区：到点附近策略仍会给几 cm/s 的小速度，底盘会前后晃。
     # 任一分量低于阈值就发 0，直到超过 cmd_deadband_exit 倍阈值才放行（滞环）。0 = 关闭该轴。
     # 只在离目标 cmd_deadband_radius 以内生效（<=0 = 全程生效），正常沿路径行驶不受影响。
+    # 必须 <= segment_arrive_threshold：比它大时死区会在到达阈值外把车钉住（实测 0.62 m 处
+    # 策略只给 ±0.2 m/s，被归零后原地不动，永远进不了 0.45 m）。
     # 用 tools/analyze_cmd.py 从采集数据里选阈值。
     cmd_deadband_v: 0.08
     cmd_deadband_w: 0.08
     cmd_deadband_exit: 2.0
-    cmd_deadband_radius: 1.0
+    cmd_deadband_radius: 0.45
     # 低通之前（tanh*scale）的策略指令，给 record_session.py 当 raw_cmd 录；留空不发布
     policy_cmd_topic: /path_aware/policy_cmd
     auto_unlock_bridge: true

@@ -24,11 +24,13 @@ import argparse
 import csv
 import math
 import os
+import re
 import sys
 
 import numpy as np
 
 CANDIDATES = (0.02, 0.03, 0.05, 0.08, 0.10, 0.15, 0.20)
+SWEEP = (0.03, 0.05, 0.08, 0.10, 0.12, 0.15, 0.20, 0.25, 0.30)
 
 
 def resolve_session(path: str) -> str:
@@ -118,6 +120,177 @@ def parked_rows(stationary: np.ndarray, min_run: int, margin: int) -> tuple[np.n
     return mask, runs
 
 
+def load_params(session: str) -> dict[str, float]:
+    """The controller parameters the *robot* was actually running (record_session dumps them).
+
+    This is how a session tells you whether the new node with the deadband is live: if
+    ``cmd_deadband_v`` is missing here, the old binary was running and nothing below applies.
+    """
+    out: dict[str, float] = {}
+    path = os.path.join(session, "controller_params.yaml")
+    if not os.path.isfile(path):
+        return out
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            match = re.match(r"\s{2,}([A-Za-z0-9_]+):\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?\d+)?)\s*$", line)
+            if match:
+                out[match.group(1)] = float(match.group(2))
+    return out
+
+
+def simulate_published(
+    raw: np.ndarray,
+    alpha: np.ndarray,
+    deadband_v: float,
+    deadband_w: float,
+    exit_factor: float,
+    active: np.ndarray,
+) -> np.ndarray:
+    """Replay the node's chain (low-pass -> deadband) over the recorded *policy* command.
+
+    ``raw`` is ``(n, 3)`` pre-low-pass `tanh(a)*scale`, ``alpha`` the retention factors of the
+    node's low-pass, and ``active[i]`` whether the deadband applies at row ``i`` (the node gates
+    it on the goal distance). Rows with NaN are treated as "node was braking": the filter state
+    and the hysteresis both reset, exactly as ``_reset_segment_state`` does.
+    """
+    n = len(raw)
+    out = np.full((n, 3), np.nan)
+    prev = np.zeros(3)
+    held = np.zeros(3, dtype=bool)
+    limits = (deadband_v, deadband_v, deadband_w)
+    for i in range(n):
+        if not np.isfinite(raw[i]).all():
+            prev = np.zeros(3)
+            held[:] = False
+            continue
+        prev = alpha * prev + (1.0 - alpha) * raw[i]
+        if active[i]:
+            for k in range(3):
+                limit = limits[k]
+                if limit <= 0.0:
+                    held[k] = False
+                    continue
+                if held[k]:
+                    if abs(prev[k]) > limit * exit_factor:
+                        held[k] = False
+                elif abs(prev[k]) < limit:
+                    held[k] = True
+                if held[k]:
+                    prev[k] = 0.0
+        else:
+            held[:] = False
+        out[i] = prev
+    return out
+
+
+def rocking_from_odom(x: np.ndarray, y: np.ndarray, mask: np.ndarray) -> tuple[float, float] | None:
+    """(span, travel): peak-to-peak along the principal axis, and the path actually walked.
+
+    While the robot holds station, ``travel`` keeps growing while ``span`` stays small; a real
+    traverse has travel close to span. ``travel / span`` above ~3 is back-and-forth rocking.
+    """
+    pts = np.column_stack([x[mask], y[mask]])
+    pts = pts[np.isfinite(pts).all(axis=1)]
+    if len(pts) < 3:
+        return None
+    centred = pts - pts.mean(axis=0)
+    values, vectors = np.linalg.eigh(centred.T @ centred)
+    projection = centred @ vectors[:, -1]
+    span = float(projection.max() - projection.min())
+    travel = float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1)))
+    return span, travel
+
+
+def print_sweep(
+    params: dict[str, float],
+    driven: np.ndarray,
+    stationary: np.ndarray,
+    speed: np.ndarray,
+    goal_dist: np.ndarray,
+    raw: np.ndarray,
+    published: np.ndarray,
+    near_goal: float,
+) -> None:
+    """Offline sweep of ``cmd_deadband_v/w`` over the recorded policy command.
+
+    One recording is enough to pick the threshold: the low-pass and the deadband are both
+    deterministic, so replaying ``raw_cmd_*`` with the session's own alpha reproduces
+    ``/cmd_vel``. The sweep reports, per threshold, how much of the parked window it zeroes and
+    what it would cost in the driving window outside the radius.
+    """
+    alpha = np.array(
+        [
+            params.get("action_alpha_vx", 0.1),
+            params.get("action_alpha_vy", 0.5),
+            params.get("action_alpha_wz", 0.5),
+        ]
+    )
+    raw_mat = np.asarray(raw, dtype=float).copy()
+    raw_mat[~driven] = np.nan
+    radius = params.get("cmd_deadband_radius", near_goal)
+    if radius <= 0.0:
+        active = driven.copy()
+    else:
+        active = driven & np.isfinite(goal_dist) & (goal_dist <= radius)
+    exit_factor = params.get("cmd_deadband_exit", 2.0)
+
+    sim_now = simulate_published(
+        raw_mat, alpha, params.get("cmd_deadband_v", 0.0), params.get("cmd_deadband_w", 0.0),
+        exit_factor, active,
+    )
+    ok = driven & np.isfinite(sim_now).all(axis=1) & np.isfinite(published).all(axis=1)
+    print("\n=== replay check (filter + recorded deadband vs recorded /cmd_vel) ===")
+    if ok.sum() > 10:
+        diff = np.abs(sim_now[ok, 0] - published[ok, 0])
+        print(f"  median |sim - published| vx = {np.median(diff):.3f} m/s, p95 = {np.percentile(diff, 95):.3f}")
+        if np.median(diff) > 0.05:
+            print("  ! replay does not match the recording: alpha or raw_cmd differ; distrust the sweep")
+    else:
+        print("  too few driven rows to check the replay")
+
+    win = stationary & active
+    drive_win = driven & ~active & np.isfinite(speed) & (speed > 0.15)
+    print("\n=== deadband sweep (replaying the recorded policy command) ===")
+    print(f"  parked window: {int(win.sum())} rows;  driving window outside {radius:g} m: {int(drive_win.sum())} rows")
+    if int(win.sum()) < 5:
+        print("  parked window is empty: the recording never held still inside the deadband radius")
+        return
+    print("   threshold   parked%zero   parked peak|vx|   parked vx flips   driving%zero")
+    best = None
+    for threshold in SWEEP:
+        sim = simulate_published(raw_mat, alpha, threshold, threshold, exit_factor, active)
+        pv = sim[win, 0]
+        pv = pv[np.isfinite(pv)]
+        if pv.size == 0:
+            continue
+        zero = 100.0 * float(np.mean(np.abs(pv) < 1e-6))
+        peak = float(np.max(np.abs(pv)))
+        flips = sign_flips(pv)
+        dv = sim[drive_win, 0]
+        dv = dv[np.isfinite(dv)]
+        dz = 100.0 * float(np.mean(np.abs(dv) < 1e-6)) if dv.size else float("nan")
+        print(f"   {threshold:7.2f}  {zero:10.0f}%  {peak:14.3f}  {flips:16d}  {dz:11.1f}%")
+        if best is None and zero >= 95.0:
+            best = threshold
+    if best is not None:
+        print(f"  -> 最小可用阈值约 {best:.2f}（parked 95% 归零），exit 保持 2.0 先上车试")
+
+    parked_raw = raw_mat[win]
+    parked_raw = parked_raw[np.isfinite(parked_raw).all(axis=1)]
+    if len(parked_raw) > 2:
+        p95 = float(np.percentile(np.abs(parked_raw[:, 0]), 95))
+        print(
+            f"  parked policy |vx| p50={np.median(np.abs(parked_raw[:, 0])):.2f} p95={p95:.2f} m/s, "
+            f"sign flips={sign_flips(parked_raw[:, 0])}"
+        )
+        if p95 > 0.4:
+            print(
+                "  ! 到点时策略仍在给 >0.4 m/s 的指令并反复换向：这是闭环极限环，死区压不住。"
+                "到点判据只看距离（segment_arrive_threshold），进阈值的那一拍就会上报；"
+                "如果一直在阈值外徘徊，那是策略在路径末端不收敛，属于训练侧的问题。"
+            )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("session", nargs="?", default="~/nav_logs/latest")
@@ -132,6 +305,18 @@ def main() -> int:
     session = resolve_session(args.session)
     d = load_columns(session)
     print(f"session: {session}  ({len(d['frame_idx'])} rows)")
+
+    params = load_params(session)
+    if params:
+        keys = ("cmd_deadband_v", "cmd_deadband_w", "cmd_deadband_exit", "cmd_deadband_radius",
+                "action_alpha_vx", "action_alpha_vy", "action_alpha_wz")
+        shown = "  ".join(f"{k}={params[k]:g}" for k in keys if k in params)
+        print(f"robot parameters at record time: {shown or '(none of the tuning keys)'}")
+        if "cmd_deadband_v" not in params:
+            print("  !! cmd_deadband_v is absent: the recorded node predates the deadband, "
+                  "so this session cannot tell you whether the filter works. Rebuild/restart first.")
+    else:
+        print("no controller_params.yaml in the session: cannot confirm which parameters were live")
 
     speed = d.get("speed_mps", np.full(len(d["frame_idx"]), np.nan))
     gate = d.get("motion_enabled", np.full(len(d["frame_idx"]), np.nan))
@@ -184,6 +369,19 @@ def main() -> int:
     print(stats("|cmd_vy|", np.abs(d["cmd_vy"][stationary]), "m/s"))
     print(stats("|cmd_wz|", np.abs(cmd_wz[stationary]), "rad/s"))
     print(f"  vx sign flips while stationary: {sign_flips(cmd_vx[stationary])}")
+    parked_cmd = cmd_vx[stationary]
+    parked_cmd = parked_cmd[np.isfinite(parked_cmd)]
+    print(f"  published cmd_vx is exactly 0 in {100.0 * float(np.mean(np.abs(parked_cmd) < 1e-6)):.0f}% of the parked samples")
+    rock = rocking_from_odom(d["robot_x"], d["robot_y"], stationary)
+    if rock is not None:
+        span, travel = rock
+        ratio = travel / span if span > 1e-3 else float("inf")
+        print(
+            f"  odom motion in the same window: span={span:.2f} m, travel={travel:.2f} m, "
+            f"travel/span={ratio:.1f}  -> {'前后晃（来回走）' if ratio > 3 else '缓慢漂移'}"
+        )
+        if travel > 0.05 and float(np.mean(np.abs(parked_cmd) < 1e-6)) > 0.9:
+            print("  ! 命令已经是精确 0 而底盘还在动：问题在底盘/低层，命令层滤波解决不了")
 
     if has_raw:
         print("\n=== stationary rows: policy command (pre-low-pass) ===")
@@ -212,7 +410,10 @@ def main() -> int:
     values = values[np.isfinite(values)]
     w_values = np.abs(cmd_wz[stationary])
     w_values = w_values[np.isfinite(w_values)]
-    print("\n=== suggested parameters ===")
+    print("\n=== suggested parameters (from the recorded published command) ===")
+    if params.get("cmd_deadband_v", 0.0) > 0.0:
+        print("  (the deadband was already on in this recording, so these published values are")
+        print("   post-filter: this estimate is biased low. Use the sweep below instead.)")
     if values.size:
         v = round(float(np.percentile(values, 95)) + 0.005, 2)
         w = round(float(np.percentile(w_values, 95)) + 0.005, 2) if w_values.size else 0.05
@@ -227,6 +428,11 @@ def main() -> int:
         print("  确认方法：同一个场景再录一次，看 stationary 段 cmd_vx 是否恒 0、goal_reached 是否出现。")
     else:
         print("  not enough samples")
+
+    if has_raw:
+        raw_mat = np.column_stack([raw_vx, raw_vy, raw_wz])
+        published_mat = np.column_stack([cmd_vx, d["cmd_vy"], cmd_wz])
+        print_sweep(params, driven, stationary, speed, goal_dist, raw_mat, published_mat, args.near_goal)
 
     if not args.no_plot:
         try:

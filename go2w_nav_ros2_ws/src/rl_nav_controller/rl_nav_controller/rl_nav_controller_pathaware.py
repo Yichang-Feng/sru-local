@@ -12,7 +12,7 @@ path-aware pair:
 
 There is **no look-ahead / carrot point**: the network attends to the whole path. The node's job
 is to hand it the path exactly as the simulation encoded it and to keep the episode semantics
-(hidden-state reset per segment, goal dwell, watchdogs).
+(hidden-state reset per segment, arrival at the path terminal, watchdogs).
 
 Topics (defaults match ``config/path_aware.yaml`` and the sru-local stack):
 
@@ -174,9 +174,14 @@ class PathAwareController(Node):
         self.blocked_min_progress = float(self.declare_parameter("blocked_min_progress", 0.1).value)
         self.blocked_speed = float(self.declare_parameter("blocked_speed", 0.1).value)
 
-        self.goal_radius = float(self.declare_parameter("goal_radius", 0.8).value)
-        self.goal_speed = float(self.declare_parameter("goal_speed", 0.25).value)
-        self.goal_dwell_steps = int(self.declare_parameter("goal_dwell_steps", 8).value)
+        # Arrival -- the same rule as `~/sru-local` main in global-path mode:
+        #   path_tracker.check_arrived(robot_xy, arrive_threshold=segment_arrive_threshold)
+        # i.e. the 2D distance from the path's **terminal point** alone, no speed gate and no
+        # dwell. Their launch files and start_*.sh run it at 0.45 m; the code fallback there is
+        # 0.20 m. The first tick inside the threshold brakes, reports goal_reached and goes idle.
+        self.segment_arrive_threshold = float(
+            self.declare_parameter("segment_arrive_threshold", 0.45).value
+        )
 
         self.alpha_vx = float(self.declare_parameter("action_alpha_vx", 0.1).value)
         self.alpha_vy = float(self.declare_parameter("action_alpha_vy", 0.5).value)
@@ -184,16 +189,18 @@ class PathAwareController(Node):
 
         # Output deadband, active only within `cmd_deadband_radius` of the goal. Near the goal the
         # policy keeps emitting a few cm/s (it was trained with the episode ending there, never
-        # with "hold station"); the chassis turns that into a visible forward/back rock and the goal
-        # dwell never completes. Any axis below `cmd_deadband_*` is published as 0 until it exceeds
-        # `cmd_deadband_exit` times the threshold again (hysteresis), and the low-pass state is
-        # zeroed with it so resuming starts from rest. 0 disables the axis.
+        # with "hold station"), and the chassis turns that into a visible forward/back rock. Any
+        # axis below `cmd_deadband_*` is published as 0 until it exceeds `cmd_deadband_exit` times
+        # the threshold again (hysteresis), and the low-pass state is zeroed with it so resuming
+        # starts from rest. 0 disables the axis.
         self.cmd_deadband_v = max(0.0, float(self.declare_parameter("cmd_deadband_v", 0.08).value))
         self.cmd_deadband_w = max(0.0, float(self.declare_parameter("cmd_deadband_w", 0.08).value))
         self.cmd_deadband_exit = max(1.0, float(self.declare_parameter("cmd_deadband_exit", 2.0).value))
         # Only inside this radius around the goal, so normal path following is untouched.
-        # <= 0 applies the deadband everywhere.
-        self.cmd_deadband_radius = float(self.declare_parameter("cmd_deadband_radius", 1.0).value)
+        # <= 0 applies the deadband everywhere. Keep it <= `segment_arrive_threshold`: a wider
+        # radius lets the deadband park the robot outside the arrival threshold (measured: it
+        # stopped at 0.62 m with the policy asking +-0.2 m/s, all of it below the exit gate).
+        self.cmd_deadband_radius = float(self.declare_parameter("cmd_deadband_radius", 0.45).value)
         # Pre-low-pass policy command, for `tools/record_session.py` (empty string = don't publish).
         self.policy_cmd_topic = str(
             self.declare_parameter("policy_cmd_topic", "/path_aware/policy_cmd").value
@@ -255,14 +262,12 @@ class PathAwareController(Node):
         self.goal_override_w = None
         self.segment_id = 0
 
-        self.goal_dwell_count = 0
         self.blocked_ref_time = time.monotonic()
         self.blocked_ref_progress = 0.0
         self.last_action = np.zeros(3, dtype=np.float64)
         self.prev_cmd = np.zeros(3, dtype=np.float64)
         self._deadband_on = np.zeros(3, dtype=bool)
         self._start_navi_sent = False
-        self._goal_reached_time = None
         self._tf_buffer = None
         self._tf_listener = None
 
@@ -631,14 +636,12 @@ class PathAwareController(Node):
         goal_w = self._active_goal()
         speed = float(np.linalg.norm(self.robot_lin_vel[:2]))
 
-        # Goal dwell: 8 consecutive steps inside 0.8 m and slower than 0.25 m/s (training's rule).
+        # Arrival: 2D distance to the terminal point alone, exactly sru-local's `check_arrived`.
         dist_goal = float(np.linalg.norm((self.robot_pos_w - goal_w)[:2]))
-        if dist_goal <= self.goal_radius and speed < self.goal_speed:
-            self.goal_dwell_count += 1
-        else:
-            self.goal_dwell_count = 0
-        if self.goal_dwell_count >= self.goal_dwell_steps:
-            self._finish_segment("goal reached")
+        if dist_goal <= self.segment_arrive_threshold:
+            self._finish_segment(
+                f"Terminal goal reached (< {self.segment_arrive_threshold:.2f}m)"
+            )
             return
 
         if not self._check_watchdogs(now, step, speed):
@@ -713,15 +716,18 @@ class PathAwareController(Node):
         self.last_action = np.zeros(3, dtype=np.float64)
         self.prev_cmd = np.zeros(3, dtype=np.float64)
         self._deadband_on[:] = False
-        self.goal_dwell_count = 0
         self._reset_progress_watchdogs()
 
     def _reset_progress_watchdogs(self) -> None:
         self.blocked_ref_time = time.monotonic()
         self.blocked_ref_progress = self.path_builder.s_track if self.path_builder.has_path else 0.0
-        self.goal_dwell_count = 0
 
     def _finish_segment(self, reason: str) -> None:
+        """Terminal goal: brake, drop the episode, report goal_reached, then idle.
+
+        Mirrors ``rl_nav_controller._finish_terminal_goal`` in ``~/sru-local`` main: GOAL_REACHED is
+        published as its own status event and the node goes idle immediately after it.
+        """
         self.brake()
         self._h = np.zeros_like(self._h)
         self._c = np.zeros_like(self._c)
@@ -732,7 +738,7 @@ class PathAwareController(Node):
         self.goal_override_w = None
         self.set_state(NavState.GOAL_REACHED, reason=reason)
         self.get_logger().info(f"[PathAware] {reason}: braked, state -> goal_reached")
-        self._goal_reached_time = time.monotonic()
+        self.set_state(NavState.IDLE, reason="goal reached reported")
 
     def _active_goal(self) -> np.ndarray:
         if self.goal_override_w is not None:
@@ -828,13 +834,6 @@ class PathAwareController(Node):
             self.brake()
             self.blocked_ref_time = now
             self.blocked_ref_progress = self.path_builder.s_track
-
-        if (
-            self.state == NavState.GOAL_REACHED
-            and self._goal_reached_time is not None
-            and now - self._goal_reached_time > 1.0
-        ):
-            self.set_state(NavState.IDLE, reason="goal_reached reported")
 
         if now - self._last_status_time >= 1.0:
             self._last_status_time = now
