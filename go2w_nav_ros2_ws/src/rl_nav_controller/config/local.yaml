@@ -7,6 +7,15 @@ rl_nav_controller:
     # internal: 本节点按 base_goal_arrive_threshold 判断到点并刹停
     # external: 不做本节点到点判断，由上层判定后通过 /motion_enabled 停止底盘
     goal_arrive_mode: internal
+    # 相对点距离（或机器狗到已锁存目标的当前距离）小于进入半径时，
+    # 不跑策略跟随，只按目标方向原地转向（不平移）；
+    # 退出半径需大于进入半径；在线只改进入半径时会自动收紧到 进入+0.10m。
+    near_goal_align_enable: true
+    near_goal_align_radius: 0.15
+    near_goal_align_exit_radius: 0.20
+    near_goal_align_tol: 0.15
+    near_goal_align_update_deadband: 0.10
+    near_goal_align_timeout: 10.0
     goal_stream_timeout: 0.0
     depth_topic: /camera/depth/image_rect_raw
     min_depth: 0.15

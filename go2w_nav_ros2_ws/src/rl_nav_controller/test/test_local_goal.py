@@ -18,6 +18,14 @@ def test_local_launch_exposes_external_arrival_option():
     assert 'external_arrive_topic' not in text
 
 
+def test_local_launch_exposes_near_goal_alignment_options():
+    text = (ROOT / 'launch' / 'sru_local.launch.py').read_text(encoding='utf-8')
+    assert "'near_goal_align_enable'" in text
+    assert "'near_goal_align_radius'" in text
+    assert "default_value='0.15'" in text
+    assert "'near_goal_align_exit_radius'" in text
+
+
 def test_local_profile_declares_vln_defaults():
     text = (ROOT / 'config' / 'local.yaml').read_text(encoding='utf-8')
     assert 'goal_frame_mode: base' in text
@@ -25,3 +33,5 @@ def test_local_profile_declares_vln_defaults():
     assert 'goal_arrive_mode: internal' in text
     assert 'external_arrive_topic' not in text
     assert 'depth_topic: /camera/depth/image_rect_raw' in text
+    assert 'near_goal_align_radius: 0.15' in text
+    assert 'near_goal_align_exit_radius: 0.20' in text

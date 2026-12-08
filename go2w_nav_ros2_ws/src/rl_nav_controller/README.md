@@ -168,6 +168,27 @@ ros2 launch rl_nav_controller sru_local.launch.py goal_arrive_mode:=external
 ./sru_ws/start_local_sru.sh --external-arrive   # run from the repository root
 ```
 
+Base-frame points closer than `near_goal_align_radius` (default 0.15 m) are
+handled as turn commands: the policy is bypassed and only yaw is published, so
+the robot rotates in place and never translates. The heading comes from the
+message orientation when present, otherwise from the direction of the point.
+The same switch also happens from the current robot-to-target distance, so a
+one-shot point published from 1 m away still turns in place once the robot
+gets within the radius. Alignment leaves the mode only above
+`near_goal_align_exit_radius` (default 0.20 m), providing hysteresis for the
+2~5 Hz stream. After convergence the alignment is released: the node holds
+zero velocity and stops correcting the heading, so a manual joystick rotation
+is not fought; only a clearly different target heading (beyond
+`near_goal_align_update_deadband`) re-arms it. The policy has no stop-at-goal
+behaviour, so without this gate it oscillates back and forth around close
+targets. All `near_goal_align_*` parameters can be changed live with
+`ros2 param set`, which is useful when tuning the smallest workable entry
+radius. When only the enter radius is changed, the exit radius is
+automatically tightened to enter + 0.10 m (unless an explicit exit radius is
+set in the same request), so an already latched alignment does not keep
+holding beyond the new threshold. Disable the feature with
+`near_goal_align_enable:=false`.
+
 ```bash
 ros2 topic pub /goal_pose geometry_msgs/PoseStamped "{
   header: {frame_id: 'base_link'},

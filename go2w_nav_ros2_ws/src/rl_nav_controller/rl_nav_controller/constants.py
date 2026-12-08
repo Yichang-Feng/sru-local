@@ -86,3 +86,8 @@ DEFAULT_TERMINAL_HEADING_TIMEOUT = 5.0   # seconds
 DEFAULT_TERMINAL_HEADING_DRIFT_TOL = 0.40 # meters (position drift guard during in-place turning)
 DEFAULT_TERMINAL_HEADING_STABLE_FRAMES = 2 # frames
 
+# Near-goal in-place alignment: when the enter radius is tuned alone, keep the
+# exit radius within this margin above it so a smaller enter radius actually
+# takes effect for points that are already inside the latched mode.
+NEAR_GOAL_ALIGN_MAX_HYSTERESIS = 0.10  # meters
+

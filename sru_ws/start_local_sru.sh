@@ -23,6 +23,8 @@
 #   ./start_local_sru.sh --goal-mode auto --rviz   # 恢复旧行为：按 frame_id 判别目标帧 + RViz 下点
 #   ./start_local_sru.sh --goal-timeout 1.5        # 开启"无新点刹停"看门狗（默认关闭）
 #   ./start_local_sru.sh --goal-arrive 0.15        # 指定 VLN 相对点的位置到点半径 (默认 10cm)
+#   ./start_local_sru.sh --near-align-radius 0.18  # 进入原地朝向对齐的相对点半径 (默认 15cm)
+#   ./start_local_sru.sh --no-near-align           # 关闭近距原地对齐，近点仍交给策略跟随
 #   ./start_local_sru.sh --external-arrive         # 不做本节点位置到点判断，由上层判定到点并通过 /motion_enabled 停止底盘
 #   ./start_local_sru.sh --policy-path /path/to/model.onnx  # 指定自定义策略模型（默认用仓库自带 deployment_policies/nav_policy.onnx）
 #
@@ -51,6 +53,13 @@ FORWARD_ARGS=()
 GOAL_FRAME_MODE="base"
 GOAL_STREAM_TIMEOUT="0.0"     # 0 = 关闭“无新点刹停”看门狗，按位置到点
 BASE_GOAL_ARRIVE="0.10"       # VLN 相对点按位置到点的半径 (m)
+# 相对点近距原地对齐：进入半径内只做朝向对齐、不平移（避免策略在近点前后抽动）
+NEAR_GOAL_ALIGN_ENABLE="true"
+NEAR_GOAL_ALIGN_RADIUS="0.15"
+NEAR_GOAL_ALIGN_EXIT_RADIUS="0.20"
+NEAR_ALIGN_EXIT_MARGIN="0.05"
+NEAR_ALIGN_RADIUS_GIVEN="false"
+NEAR_ALIGN_EXIT_GIVEN="false"
 # 到点判定:
 #   internal = 本节点按 BASE_GOAL_ARRIVE 判断到点并刹停 (默认)
 #   external = 不做本节点到点判断，由上层判定后通过 /motion_enabled 停止底盘
@@ -96,6 +105,21 @@ while [[ $# -gt 0 ]]; do
             BASE_GOAL_ARRIVE="$2"
             shift 2
             ;;
+        --no-near-align)
+            # 关闭近距原地对齐：小于进入半径的相对点仍交给策略跟随
+            NEAR_GOAL_ALIGN_ENABLE="false"
+            shift
+            ;;
+        --near-align-radius)
+            NEAR_GOAL_ALIGN_RADIUS="$2"
+            NEAR_ALIGN_RADIUS_GIVEN="true"
+            shift 2
+            ;;
+        --near-align-exit-radius)
+            NEAR_GOAL_ALIGN_EXIT_RADIUS="$2"
+            NEAR_ALIGN_EXIT_GIVEN="true"
+            shift 2
+            ;;
         --external-arrive|--vln-arrive)
             # 到点由上层判定并停止底盘，本节点不做位置到点判断
             GOAL_ARRIVE_MODE="external"
@@ -112,11 +136,18 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# 只显式给了 --near-align-radius 时，退出半径收紧到 进入 + 0.05m，
+# 否则缩小进入半径后，已锁存状态的退出判断仍会停在旧的 0.20m。
+if [ "$NEAR_ALIGN_RADIUS_GIVEN" = "true" ] && [ "$NEAR_ALIGN_EXIT_GIVEN" = "false" ]; then
+    NEAR_GOAL_ALIGN_EXIT_RADIUS=$(awk -v r="$NEAR_GOAL_ALIGN_RADIUS" -v m="$NEAR_ALIGN_EXIT_MARGIN" 'BEGIN { printf "%.2f", r + m }')
+fi
+
 echo -e "${CYAN}================================================================${NC}"
 echo -e "${CYAN}   Unitree Go2W 单独启动局部 SRU 避障导航系统 (Standalone Local Launch) ${NC}"
 echo -e "${CYAN}   感知相机: ${GREEN}${CAMERA_TYPE}${CYAN} (可通过 --zed 或 --realsense 切换)         ${NC}"
 echo -e "${CYAN}   控制对齐: ${GREEN}按 [B] 停止刹停，按 [A] 启动/恢复运动${CYAN}                  ${NC}"
 echo -e "${CYAN}   目标模式: ${GREEN}${GOAL_FRAME_MODE}${CYAN} (base=VLN 相对点，按位置 ${BASE_GOAL_ARRIVE}m 到点) ${NC}"
+echo -e "${CYAN}   近距原地对齐: ${GREEN}${NEAR_GOAL_ALIGN_ENABLE}${CYAN} (进入 ${NEAR_GOAL_ALIGN_RADIUS}m / 退出 ${NEAR_GOAL_ALIGN_EXIT_RADIUS}m，只转向不平移) ${NC}"
 echo -e "${CYAN}   无新点看门狗: ${GREEN}${GOAL_STREAM_TIMEOUT}s${CYAN} (0=关闭)${NC}"
 echo -e "${CYAN}   RViz 可视化: ${GREEN}${ENABLE_RVIZ}${CYAN} (--vln 模式默认关闭)${NC}"
 echo -e "${CYAN}   到点判定: ${GREEN}${GOAL_ARRIVE_MODE}${CYAN} (internal=本节点按位置 ${BASE_GOAL_ARRIVE}m 到点; external=由上层判定后通过 /motion_enabled 停止底盘)${NC}"
@@ -613,6 +644,9 @@ if [ -n "$SRC_SCRIPT" ]; then
       -p goal_stream_timeout:=${GOAL_STREAM_TIMEOUT} \
       -p base_goal_arrive_threshold:=${BASE_GOAL_ARRIVE} \
       -p goal_arrive_mode:=${GOAL_ARRIVE_MODE} \
+      -p near_goal_align_enable:=${NEAR_GOAL_ALIGN_ENABLE} \
+      -p near_goal_align_radius:=${NEAR_GOAL_ALIGN_RADIUS} \
+      -p near_goal_align_exit_radius:=${NEAR_GOAL_ALIGN_EXIT_RADIUS} \
       -r /dlio/odom_node/odom:=/lio/robo/odom \
       -r /path_manager/path_manager_ros/nav_vel:=/cmd_vel
     RET_CODE=$?
@@ -628,6 +662,9 @@ else
       -p goal_stream_timeout:=${GOAL_STREAM_TIMEOUT} \
       -p base_goal_arrive_threshold:=${BASE_GOAL_ARRIVE} \
       -p goal_arrive_mode:=${GOAL_ARRIVE_MODE} \
+      -p near_goal_align_enable:=${NEAR_GOAL_ALIGN_ENABLE} \
+      -p near_goal_align_radius:=${NEAR_GOAL_ALIGN_RADIUS} \
+      -p near_goal_align_exit_radius:=${NEAR_GOAL_ALIGN_EXIT_RADIUS} \
       -r /dlio/odom_node/odom:=/lio/robo/odom \
       -r /path_manager/path_manager_ros/nav_vel:=/cmd_vel
     RET_CODE=$?

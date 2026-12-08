@@ -4,6 +4,7 @@ import os
 import sys
 import time
 import json
+import math
 import argparse
 
 # Ensure package root (.../src/rl_nav_controller) is in sys.path and remove inner module dir to avoid package shadowing
@@ -27,6 +28,7 @@ from nav_msgs.msg import Odometry, Path
 from sensor_msgs.msg import Image, Joy
 from std_msgs.msg import Header, Bool, String
 from visualization_msgs.msg import Marker
+from rcl_interfaces.msg import SetParametersResult
 
 import cv2
 from cv_bridge import CvBridge
@@ -418,6 +420,18 @@ class NavigationPolicyNode(Node):
         #              point and never declares arrival on its own
         self.declare_parameter('goal_arrive_mode', 'internal')  # internal | external
 
+        # Near-goal in-place heading alignment for VLN base-frame points.
+        # The policy has no stop-at-goal behaviour and is out of distribution at
+        # these ranges, so points closer than near_goal_align_radius are treated
+        # as turn commands: only yaw is commanded, linear velocity stays zero.
+        # exit_radius > radius adds hysteresis for the 2~5 Hz VLN point stream.
+        self.declare_parameter('near_goal_align_enable', True)
+        self.declare_parameter('near_goal_align_radius', 0.15)  # enter radius (m, base xy)
+        self.declare_parameter('near_goal_align_exit_radius', 0.20)  # leave radius (m)
+        self.declare_parameter('near_goal_align_tol', 0.15)  # aligned tolerance (rad)
+        self.declare_parameter('near_goal_align_update_deadband', 0.10)  # rad
+        self.declare_parameter('near_goal_align_timeout', 10.0)  # s; a 180° turn takes ~7 s
+
         # Terminal heading alignment parameters
         self.declare_parameter('enable_terminal_heading_align', getattr(constants, 'DEFAULT_ENABLE_TERMINAL_HEADING_ALIGN', True))
         self.declare_parameter('terminal_heading_tol', getattr(constants, 'DEFAULT_TERMINAL_HEADING_TOL', 0.26))
@@ -488,6 +502,28 @@ class NavigationPolicyNode(Node):
         self.terminal_heading_timeout = float(self.get_parameter('terminal_heading_timeout').value)
         self.terminal_heading_drift_tol = float(self.get_parameter('terminal_heading_drift_tol').value)
         self.terminal_heading_stable_frames = int(self.get_parameter('terminal_heading_stable_frames').value)
+
+        self.near_goal_align_enable = bool(self.get_parameter('near_goal_align_enable').value)
+        self.near_goal_align_radius = float(self.get_parameter('near_goal_align_radius').value)
+        self.near_goal_align_exit_radius = float(self.get_parameter('near_goal_align_exit_radius').value)
+        self.near_goal_align_tol = float(self.get_parameter('near_goal_align_tol').value)
+        self.near_goal_align_update_deadband = float(self.get_parameter('near_goal_align_update_deadband').value)
+        self.near_goal_align_timeout = float(self.get_parameter('near_goal_align_timeout').value)
+        if self.near_goal_align_exit_radius <= self.near_goal_align_radius:
+            self.get_logger().warn(
+                f'near_goal_align_exit_radius ({self.near_goal_align_exit_radius:.2f}m) must be '
+                f'> near_goal_align_radius ({self.near_goal_align_radius:.2f}m); using radius + 0.15m.')
+            self.near_goal_align_exit_radius = self.near_goal_align_radius + 0.15
+        if self.near_goal_align_enable:
+            self.get_logger().info(
+                f'Near-goal in-place alignment: enter<={self.near_goal_align_radius:.2f}m | '
+                f'exit>{self.near_goal_align_exit_radius:.2f}m | '
+                f'tol={np.degrees(self.near_goal_align_tol):.1f}° | '
+                f'update_deadband={np.degrees(self.near_goal_align_update_deadband):.1f}° | '
+                f'timeout={self.near_goal_align_timeout:.1f}s'
+            )
+        # Live tuning: ros2 param set /navigation_policy_node near_goal_align_radius X
+        self.add_on_set_parameters_callback(self._on_parameter_update)
 
         # Publishers
         self.cmd_vel_publisher = self.create_publisher(
@@ -666,6 +702,15 @@ class NavigationPolicyNode(Node):
         self.heading_align_frame_id = None
         # Whether the active single goal carries an explicit heading constraint.
         self.goal_has_heading = False
+
+        # VLN near-goal in-place alignment state. While active the policy is
+        # bypassed and only yaw is commanded (linear velocity stays zero).
+        self.near_goal_align_active = False
+        self.near_goal_align_target_yaw = None  # world/odom frame yaw
+        self.near_goal_align_start_time = None
+        self.near_goal_align_stable_count = 0
+        self.near_goal_align_done = False
+        self.near_goal_align_timed_out = False
 
         # Joystick state
         self.joy_linear_x = 0.0
@@ -1081,6 +1126,7 @@ class NavigationPolicyNode(Node):
             self.goal_is_relative = False
             self.last_goal_rx_time = None
             self.is_aligning_heading = False
+            self._reset_near_goal_align(reset_policy_state=False)
             self.heading_align_frame_id = None
             self.goal_has_heading = False
             self.set_state(
@@ -1161,6 +1207,7 @@ class NavigationPolicyNode(Node):
         self.goal_is_relative = False
         self.last_goal_rx_time = None
         self.is_aligning_heading = False
+        self._reset_near_goal_align(reset_policy_state=False)
         self.heading_align_target_yaw = None
         self.heading_align_terminal_pos = None
         self.heading_align_start_time = None
@@ -1289,6 +1336,291 @@ class NavigationPolicyNode(Node):
             if yaw_diff > self.terminal_heading_tol:
                 return False
         return True
+
+    @staticmethod
+    def _wrap_angle(angle):
+        """Wrap an angle to [-pi, pi]."""
+        return math.atan2(math.sin(angle), math.cos(angle))
+
+    def _on_parameter_update(self, params):
+        """Apply live updates to the near-goal alignment parameters.
+
+        Lets ``ros2 param set /navigation_policy_node near_goal_align_radius X``
+        take effect without restarting the node, which is convenient when
+        tuning the smallest workable entry radius on the robot.
+        """
+        new_enable = self.near_goal_align_enable
+        new_radius = self.near_goal_align_radius
+        new_exit = self.near_goal_align_exit_radius
+        new_tol = self.near_goal_align_tol
+        new_deadband = self.near_goal_align_update_deadband
+        new_timeout = self.near_goal_align_timeout
+        changed = False
+        radius_given = False
+        exit_given = False
+        for p in params:
+            try:
+                if p.name == 'near_goal_align_enable':
+                    new_enable = bool(p.value)
+                elif p.name == 'near_goal_align_radius':
+                    new_radius = float(p.value)
+                    radius_given = True
+                elif p.name == 'near_goal_align_exit_radius':
+                    new_exit = float(p.value)
+                    exit_given = True
+                elif p.name == 'near_goal_align_tol':
+                    new_tol = float(p.value)
+                elif p.name == 'near_goal_align_update_deadband':
+                    new_deadband = float(p.value)
+                elif p.name == 'near_goal_align_timeout':
+                    new_timeout = float(p.value)
+                else:
+                    continue
+            except (TypeError, ValueError) as exc:
+                return SetParametersResult(
+                    successful=False, reason=f'invalid value for {p.name}: {exc}')
+            changed = True
+
+        if not changed:
+            return SetParametersResult(successful=True)
+        if new_exit <= new_radius:
+            return SetParametersResult(
+                successful=False,
+                reason='near_goal_align_exit_radius must be greater than near_goal_align_radius')
+
+        # Tuning only the enter radius should not leave the exit radius far
+        # above it: while active, the exit radius is what decides whether a
+        # new point stays in in-place alignment.
+        exit_clamped = False
+        max_exit = new_radius + constants.NEAR_GOAL_ALIGN_MAX_HYSTERESIS
+        if radius_given and not exit_given and new_exit > max_exit:
+            new_exit = max_exit
+            exit_clamped = True
+
+        self.near_goal_align_enable = new_enable
+        self.near_goal_align_radius = new_radius
+        self.near_goal_align_exit_radius = new_exit
+        self.near_goal_align_tol = new_tol
+        self.near_goal_align_update_deadband = new_deadband
+        self.near_goal_align_timeout = new_timeout
+        if not new_enable and getattr(self, 'near_goal_align_active', False):
+            self._reset_near_goal_align()
+        clamp_str = ' (exit auto-clamped)' if exit_clamped else ''
+        self.get_logger().info(
+            f'[VLN NearAlign] live params: enable={new_enable} | '
+            f'radius={new_radius:.2f}m | exit={new_exit:.2f}m{clamp_str} | '
+            f'tol={np.degrees(new_tol):.1f}° | '
+            f'update_deadband={np.degrees(new_deadband):.1f}° | '
+            f'timeout={new_timeout:.1f}s'
+        )
+        return SetParametersResult(successful=True)
+
+    def _reset_near_goal_align(self, reset_policy_state=True):
+        """Clear the VLN near-goal in-place alignment state.
+
+        ``reset_policy_state`` also drops the last action and requests an LSTM
+        hidden-state reset, so an in-place turn cannot leak into the following
+        policy rollout.
+        """
+        was_active = bool(getattr(self, 'near_goal_align_active', False))
+        self.near_goal_align_active = False
+        self.near_goal_align_target_yaw = None
+        self.near_goal_align_start_time = None
+        self.near_goal_align_stable_count = 0
+        self.near_goal_align_done = False
+        self.near_goal_align_timed_out = False
+        if was_active and reset_policy_state:
+            self.prev_cmd = np.zeros(3)
+            self.last_action = self._reset_last_action()
+            self.is_reset_hidden_state = True
+
+    def _update_near_goal_align(self, dist_xy, p_b, robot_yaw, target_yaw_w, goal_has_heading):
+        """Enter/update the near-goal in-place heading alignment for VLN points.
+
+        A base-frame point closer than ``near_goal_align_radius`` is treated as
+        a turn command: the robot only aligns its heading and never translates.
+        The desired heading comes from the message orientation when it carries
+        one, otherwise from the direction of the point itself.
+
+        Returns True while near-goal alignment is active.
+        """
+        if not self.near_goal_align_enable:
+            if getattr(self, 'near_goal_align_active', False):
+                self._reset_near_goal_align()
+            return False
+
+        if self.near_goal_align_active:
+            if dist_xy > self.near_goal_align_exit_radius:
+                self.get_logger().info(
+                    f'[VLN NearAlign] New point at {dist_xy:.2f}m > exit radius '
+                    f'{self.near_goal_align_exit_radius:.2f}m: leaving in-place alignment.'
+                )
+                self._reset_near_goal_align()
+                return False
+        elif dist_xy > self.near_goal_align_radius:
+            return False
+
+        if goal_has_heading and target_yaw_w is not None:
+            desired_yaw = float(target_yaw_w)
+            yaw_source = 'goal orientation'
+        elif dist_xy > 1e-3:
+            desired_yaw = float(robot_yaw) + math.atan2(float(p_b[1]), float(p_b[0]))
+            yaw_source = 'point bearing'
+        else:
+            desired_yaw = float(robot_yaw)
+            yaw_source = 'current heading'
+        desired_yaw = self._wrap_angle(desired_yaw)
+
+        if not self.near_goal_align_active:
+            self.near_goal_align_active = True
+            self.near_goal_align_target_yaw = desired_yaw
+            self.near_goal_align_start_time = self.robot_odom_time
+            self.near_goal_align_stable_count = 0
+            self.near_goal_align_done = False
+            self.near_goal_align_timed_out = False
+            self.prev_cmd = np.zeros(3)
+            self.last_action = self._reset_last_action()
+            self.get_logger().info(
+                '\033[96m' +
+                f'[VLN NearAlign] Point at {dist_xy:.2f}m <= {self.near_goal_align_radius:.2f}m: '
+                f'in-place heading alignment ({yaw_source}), no translation. '
+                f'target_yaw={math.degrees(desired_yaw):.1f}°' +
+                '\033[0m'
+            )
+            return True
+
+        yaw_diff = self._wrap_angle(desired_yaw - self.near_goal_align_target_yaw)
+        if abs(yaw_diff) > self.near_goal_align_update_deadband:
+            self.near_goal_align_target_yaw = desired_yaw
+            self.near_goal_align_start_time = self.robot_odom_time
+            self.near_goal_align_stable_count = 0
+            self.near_goal_align_done = False
+            self.near_goal_align_timed_out = False
+            self.get_logger().info(
+                f'[VLN NearAlign] Target heading updated by {math.degrees(yaw_diff):+.1f}° '
+                f'({yaw_source}) -> {math.degrees(desired_yaw):.1f}°.',
+                throttle_duration_sec=1.0
+            )
+        return True
+
+    def _maybe_enter_near_goal_align_from_target(self):
+        """Switch to in-place alignment when the robot is within the radius of
+        the latched single goal.
+
+        A one-shot base-frame point can be far (e.g. 1 m) at receipt, so the
+        message-side check in ``_handle_base_frame_goal`` never sees it close.
+        This check uses the current robot-to-target distance, so the terminal
+        approach also turns in place instead of letting the policy oscillate.
+        """
+        if not self.near_goal_align_enable or not self.goal_is_relative:
+            return False
+        if self.near_goal_align_active:
+            return True
+        if self.target_pos_w is None or self.robot_pos_w is None or self.robot_orientation_w is None:
+            return False
+
+        dx = float(self.target_pos_w[0]) - float(self.robot_pos_w[0])
+        dy = float(self.target_pos_w[1]) - float(self.robot_pos_w[1])
+        dist_xy = math.hypot(dx, dy)
+        if dist_xy > self.near_goal_align_radius:
+            return False
+
+        qw, qx, qy, qz = (float(v) for v in self.robot_orientation_w)
+        robot_yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+        cos_yaw, sin_yaw = math.cos(robot_yaw), math.sin(robot_yaw)
+        target_vec_b = np.array([
+            cos_yaw * dx + sin_yaw * dy,
+            -sin_yaw * dx + cos_yaw * dy,
+        ], dtype=np.float32)
+        return self._update_near_goal_align(
+            dist_xy, target_vec_b, robot_yaw, self.target_yaw_w, self.goal_has_heading
+        )
+
+    def _publish_in_place_twist(self, wz=0.0):
+        """Publish a translation-free Twist (in-place rotation or hold)."""
+        twist = Twist()
+        twist.linear.x = 0.0
+        twist.linear.y = 0.0
+        twist.angular.z = float(wz)
+        self.cmd_vel_publisher.publish(twist)
+        self.cmd_vel_direct_publisher.publish(twist)
+        return twist
+
+    def _handle_near_goal_alignment(self):
+        """Rotate in place toward the latched VLN near-goal heading.
+
+        Linear velocity is always zero: translation and arrival stay with the
+        upstream for these points. On convergence or timeout the robot simply
+        holds; the state stays RUNNING so the upper layer can stop the chassis
+        via /motion_enabled when it decides the goal is reached.
+        """
+        if self.near_goal_align_target_yaw is None or self.robot_orientation_w is None:
+            self.prev_cmd = np.zeros(3)
+            self._publish_in_place_twist(0.0)
+            return
+
+        if self.near_goal_align_done:
+            # The terminal in-place turn is complete. Hold zero and do not
+            # correct the heading again: a manual joystick rotation after the
+            # alignment must not be fought. A new distinct target heading
+            # re-arms the alignment in _update_near_goal_align.
+            self.prev_cmd = np.zeros(3)
+            self._publish_in_place_twist(0.0)
+            return
+
+        qw, qx, qy, qz = (float(v) for v in self.robot_orientation_w)
+        robot_yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+        yaw_err = self._wrap_angle(self.near_goal_align_target_yaw - robot_yaw)
+
+        if (self.near_goal_align_start_time is not None
+                and self.robot_odom_time - self.near_goal_align_start_time > self.near_goal_align_timeout):
+            if not self.near_goal_align_timed_out:
+                self.get_logger().warn(
+                    f'[VLN NearAlign] Heading alignment timeout '
+                    f'({self.near_goal_align_timeout:.1f}s, err={math.degrees(yaw_err):.1f}°); '
+                    'holding zero velocity.'
+                )
+                self.near_goal_align_timed_out = True
+            self.prev_cmd = np.zeros(3)
+            self._publish_in_place_twist(0.0)
+            return
+
+        if abs(yaw_err) <= self.near_goal_align_tol:
+            self.near_goal_align_stable_count += 1
+            if self.near_goal_align_stable_count >= self.terminal_heading_stable_frames:
+                if not self.near_goal_align_done:
+                    self.get_logger().info(
+                        '\033[92m' +
+                        f'[VLN NearAlign] Heading aligned (err={math.degrees(abs(yaw_err)):.1f}° '
+                        f'<= {math.degrees(self.near_goal_align_tol):.1f}°); holding zero velocity.' +
+                        '\033[0m'
+                    )
+                    self.near_goal_align_done = True
+                self.prev_cmd = np.zeros(3)
+                self._publish_in_place_twist(0.0)
+                return
+        else:
+            self.near_goal_align_stable_count = 0
+
+        abs_err = abs(yaw_err)
+        sign = 1.0 if yaw_err >= 0.0 else -1.0
+        raw_wz = abs_err * self.terminal_heading_kp + self.terminal_heading_deadband
+        wz_mag = float(np.clip(raw_wz, self.terminal_heading_min_vel, self.terminal_heading_max_vel))
+        target_wz = sign * wz_mag
+
+        filter_coef = np.array(constants.LOW_PASS_FILTER_COEF)
+        filt_model = filter_coef * np.array([0.0, 0.0, target_wz]) + (1.0 - filter_coef) * self.prev_cmd
+        self.prev_cmd = filt_model
+        twist = self._publish_in_place_twist(float(filt_model[2]))
+
+        self.visualization_manager.publish_twist_marker(
+            twist, self.robot_odom_time, self.robot_frame_id, self.twist_marker_publisher
+        )
+        self.get_logger().info(
+            f'[VLN NearAlign] In-place turn: err={math.degrees(yaw_err):.1f}°, '
+            f'target_wz={target_wz:.2f}rad/s, filt_wz={twist.angular.z:.2f}rad/s',
+            throttle_duration_sec=0.5
+        )
 
     def _should_finish_single_goal(self):
         """Whether the active single goal should finish on the internal check.
@@ -1517,6 +1849,7 @@ class NavigationPolicyNode(Node):
         # 4) Load path into tracker and reset blocked detector
         self.goal_reached_latched = False
         self.is_aligning_heading = False
+        self._reset_near_goal_align()
         self.heading_align_target_yaw = None
         self.heading_align_terminal_pos = None
         self.heading_align_start_time = None
@@ -1649,6 +1982,11 @@ class NavigationPolicyNode(Node):
         #    reported as FAILED. After A the normal 4.0 s stall rule resumes.
         if not getattr(self, 'chassis_motion_enabled', True):
             self._stop_robot()
+            if self.near_goal_align_active:
+                # A closed motion gate (B) must not consume the near-goal
+                # alignment timeout: restart the window once motion is allowed.
+                self.near_goal_align_start_time = self.robot_odom_time
+                self.near_goal_align_timed_out = False
             if self.state == NavState.RUNNING and hasattr(self, 'blocked_detector') and hasattr(self, 'path_tracker') and self.path_tracker.has_path():
                 self.blocked_detector.reset(self.robot_odom_time, self.path_tracker.current_progress)
             return
@@ -1658,6 +1996,15 @@ class NavigationPolicyNode(Node):
             self._stop_robot()
             self.is_aligning_heading = False
             self.heading_align_frame_id = None
+            if self.state == NavState.STOPPED and self.near_goal_align_active:
+                # A mission pause also must not consume the alignment timeout.
+                self.near_goal_align_start_time = self.robot_odom_time
+                self.near_goal_align_timed_out = False
+            # A mission pause keeps the near-goal turn latched: after resume it
+            # continues in place instead of handing the close point to the
+            # policy. Hard failures drop it.
+            if self.state in (NavState.ERROR, NavState.FAILED):
+                self._reset_near_goal_align()
             # If in STOPPED state and path is present, keep blocked_detector window refreshed
             # so pausing does not accumulate stale stationary time into stall timeout
             if self.state == NavState.STOPPED and hasattr(self, 'blocked_detector') and hasattr(self, 'path_tracker') and self.path_tracker.has_path():
@@ -1668,6 +2015,7 @@ class NavigationPolicyNode(Node):
         if self.is_abort_goal:
             self._stop_robot()
             self.is_aligning_heading = False
+            self._reset_near_goal_align()
             if self.target_pos_w is not None:
                 self.waypoint_manager.re_add_aborted_waypoint(self.target_pos_w)
             self.target_pos_w = None
@@ -1685,6 +2033,13 @@ class NavigationPolicyNode(Node):
         if self.is_aligning_heading:
             frame_id = getattr(self, 'heading_align_frame_id', None)
             self._handle_terminal_heading_alignment(frame_id=frame_id)
+            return
+
+        # VLN near-goal mode: a point closer than near_goal_align_radius is a
+        # turn command. The policy is bypassed and only yaw is published, so
+        # the robot rotates in place and never translates.
+        if self.near_goal_align_active:
+            self._handle_near_goal_alignment()
             return
 
         # 2) Segmented Path tracking logic (lookahead carrot point & blocked detection)
@@ -1805,6 +2160,12 @@ class NavigationPolicyNode(Node):
             return
         else:
             # Single goal tracking mode (e.g. from /goal_pose)
+            if self._maybe_enter_near_goal_align_from_target():
+                # One-shot VLN points can be far when received; switch to
+                # in-place alignment as soon as the robot gets within the
+                # radius of the latched target.
+                self._handle_near_goal_alignment()
+                return
             if self._should_finish_single_goal():
                 # VLN base-frame goals use a tighter arrival radius (default 10 cm);
                 # world-frame goals keep the historical threshold.
@@ -2321,6 +2682,13 @@ class NavigationPolicyNode(Node):
         incoming point is re-latched to the world frame at receipt time, so
         VLN may refine a point near the previous one; the robot simply follows
         the newest target and stops once it is within the arrival radius.
+
+        Points closer than ``near_goal_align_radius`` (default 0.15 m) are
+        treated as turn commands instead: the policy has no stop-at-goal
+        behaviour and oscillates at such ranges, so the node only rotates in
+        place toward the point/orientation and never translates. A one-shot
+        point that was far at receipt is switched when the robot gets within
+        the radius of the latched target (see generate_cmd_vel).
         """
         if self.robot_pos_w is None or self.robot_orientation_w is None:
             self.get_logger().warn(
@@ -2365,7 +2733,12 @@ class NavigationPolicyNode(Node):
         else:
             target_yaw = float(robot_yaw)
 
-        if self._is_repeated_goal_during_alignment(goal_pos, target_yaw, goal_has_heading):
+        dist_xy = float(np.hypot(float(p_b[0]), float(p_b[1])))
+        near_align = self._update_near_goal_align(
+            dist_xy, p_b, robot_yaw, target_yaw, goal_has_heading
+        )
+
+        if not near_align and self._is_repeated_goal_during_alignment(goal_pos, target_yaw, goal_has_heading):
             # Keep turning to the already latched heading; merely refresh the
             # watchdog timestamp so the stream is not mistaken for a stale one.
             self.last_goal_rx_time = time.time()
@@ -2377,7 +2750,11 @@ class NavigationPolicyNode(Node):
 
         self.target_pos_w = goal_pos
         self.last_target_pos = list(goal_pos)
-        self.target_yaw_w = target_yaw
+        self.target_yaw_w = (
+            float(self.near_goal_align_target_yaw)
+            if near_align and self.near_goal_align_target_yaw is not None
+            else target_yaw
+        )
         self.goal_has_heading = goal_has_heading
 
         self.goal_is_relative = True
@@ -2413,13 +2790,15 @@ class NavigationPolicyNode(Node):
         # stale the upstream frame was (capture -> latch latency).
         goal_age = self.robot_odom_time - goal_stamp_s if goal_stamp_s > 0.0 else None
         age_str = f' stamp_age={goal_age * 1000.0:.0f}ms' if goal_age is not None else ""
+        align_str = ' [near-align: in place, no translation]' if near_align else ''
         self.get_logger().info(
             '\033[96m' +
             f'[VLN] base goal=[{p_b[0]:.2f}, {p_b[1]:.2f}, {p_b[2]:.2f}] ({dist_b:.2f}m) '
             f'frame={msg.header.frame_id.strip() or "-"}{age_str} -> '
             f'world=[{self.target_pos_w[0]:.2f}, {self.target_pos_w[1]:.2f}, {self.target_pos_w[2]:.2f}], '
             f'target_yaw: {self.target_yaw_w:.2f} rad ({np.degrees(self.target_yaw_w):.1f}°), '
-            f'Robot: {robot_pos_str}. Arrival radius: {self.base_goal_arrive_threshold:.2f}m.'
+            f'Robot: {robot_pos_str}. Arrival radius: {self.base_goal_arrive_threshold:.2f}m'
+            f'{align_str}.'
             '\033[0m',
             throttle_duration_sec=0.5
         )
@@ -2503,6 +2882,7 @@ class NavigationPolicyNode(Node):
         self.path_tracker.clear()
         self.blocked_detector.reset(self.robot_odom_time, progress_s=0.0)
         self.is_aligning_heading = False
+        self._reset_near_goal_align()
         self.heading_align_target_yaw = None
         self.heading_align_terminal_pos = None
         self.heading_align_start_time = None

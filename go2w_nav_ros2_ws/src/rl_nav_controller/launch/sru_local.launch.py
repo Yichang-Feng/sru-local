@@ -15,6 +15,8 @@
 RealSense D435i 深度话题、启动时只置 /startNavi（不自动打开 /motion_enabled）。
 goal_arrive_mode:=external 时本节点不再做位置到点判断，持续跟随最新相对点，
 由上层判定到点后通过 /motion_enabled 停止底盘。
+相对点小于 near_goal_align_radius（默认 0.15 m）时只做原地朝向对齐、不平移：
+策略在近距没有到点/停止行为，继续跟随会在目标附近前后抽动。
 """
 
 from launch import LaunchDescription
@@ -43,6 +45,30 @@ def generate_launch_description():
         'goal_arrive_mode',
         default_value='internal',
         description="到点判定: internal=本节点按 base_goal_arrive_threshold 判定并刹停; external=不做到点判断，由上层自行判定并通过 /motion_enabled 停止底盘")
+    near_goal_align_enable_arg = DeclareLaunchArgument(
+        'near_goal_align_enable',
+        default_value='true',
+        description='VLN 相对点小于 near_goal_align_radius 时只做原地朝向对齐，不平移')
+    near_goal_align_radius_arg = DeclareLaunchArgument(
+        'near_goal_align_radius',
+        default_value='0.15',
+        description='进入原地朝向对齐的相对点距离 (m)')
+    near_goal_align_exit_radius_arg = DeclareLaunchArgument(
+        'near_goal_align_exit_radius',
+        default_value='0.20',
+        description='退出原地朝向对齐的相对点距离 (m，需大于进入半径)')
+    near_goal_align_tol_arg = DeclareLaunchArgument(
+        'near_goal_align_tol',
+        default_value='0.15',
+        description='原地朝向对齐的收敛容差 (rad)')
+    near_goal_align_update_deadband_arg = DeclareLaunchArgument(
+        'near_goal_align_update_deadband',
+        default_value='0.10',
+        description='原地对齐目标朝向的更新死区 (rad)')
+    near_goal_align_timeout_arg = DeclareLaunchArgument(
+        'near_goal_align_timeout',
+        default_value='10.0',
+        description='原地对齐超时 (s)，超时后保持零速等待上层停止')
 
     # ------------------------------------------------------------------
     # 感知 / 里程计参数
@@ -88,6 +114,12 @@ def generate_launch_description():
             'goal_stream_timeout': PythonExpression(["float('", LaunchConfiguration('goal_stream_timeout'), "')"]),
             'base_goal_arrive_threshold': PythonExpression(["float('", LaunchConfiguration('base_goal_arrive_threshold'), "')"]),
             'goal_arrive_mode': LaunchConfiguration('goal_arrive_mode'),
+            'near_goal_align_enable': PythonExpression(["'true' == '", LaunchConfiguration('near_goal_align_enable'), "'"]),
+            'near_goal_align_radius': PythonExpression(["float('", LaunchConfiguration('near_goal_align_radius'), "')"]),
+            'near_goal_align_exit_radius': PythonExpression(["float('", LaunchConfiguration('near_goal_align_exit_radius'), "')"]),
+            'near_goal_align_tol': PythonExpression(["float('", LaunchConfiguration('near_goal_align_tol'), "')"]),
+            'near_goal_align_update_deadband': PythonExpression(["float('", LaunchConfiguration('near_goal_align_update_deadband'), "')"]),
+            'near_goal_align_timeout': PythonExpression(["float('", LaunchConfiguration('near_goal_align_timeout'), "')"]),
             # 感知 / 里程计
             'depth_topic': LaunchConfiguration('depth_topic'),
             'min_depth': PythonExpression(["float('", LaunchConfiguration('min_depth'), "')"]),
@@ -109,6 +141,12 @@ def generate_launch_description():
         goal_stream_timeout_arg,
         base_goal_arrive_threshold_arg,
         goal_arrive_mode_arg,
+        near_goal_align_enable_arg,
+        near_goal_align_radius_arg,
+        near_goal_align_exit_radius_arg,
+        near_goal_align_tol_arg,
+        near_goal_align_update_deadband_arg,
+        near_goal_align_timeout_arg,
         depth_topic_arg,
         min_depth_arg,
         max_depth_arg,

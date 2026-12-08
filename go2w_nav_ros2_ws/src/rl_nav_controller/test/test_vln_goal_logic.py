@@ -97,6 +97,26 @@ def make_node(yaw=math.pi / 2.0):
     node.heading_align_start_time = None
     node.heading_align_stable_count = 0
 
+    node.near_goal_align_enable = True
+    node.near_goal_align_radius = 0.30
+    node.near_goal_align_exit_radius = 0.35
+    node.near_goal_align_tol = 0.15
+    node.near_goal_align_update_deadband = 0.10
+    node.near_goal_align_timeout = 10.0
+    node.near_goal_align_active = False
+    node.near_goal_align_target_yaw = None
+    node.near_goal_align_start_time = None
+    node.near_goal_align_stable_count = 0
+    node.near_goal_align_done = False
+    node.near_goal_align_timed_out = False
+
+    node.terminal_heading_kp = 1.2
+    node.terminal_heading_deadband = 0.12
+    node.terminal_heading_min_vel = 0.15
+    node.terminal_heading_max_vel = 0.45
+    node.terminal_heading_timeout = 5.0
+    node.terminal_heading_stable_frames = 2
+
     node.state = NavState.IDLE
     node.error_msg = ''
     node.prev_cmd = __import__('numpy').zeros(3)
@@ -117,6 +137,13 @@ def pose_msg(frame_id, x, y, z, yaw=None):
     if yaw is not None:
         msg.pose.orientation.w = math.cos(yaw / 2.0)
         msg.pose.orientation.z = math.sin(yaw / 2.0)
+    return msg
+
+
+def pose_msg_no_heading(frame_id, x, y, z):
+    """Base-frame goal with a zero-norm quaternion = no heading constraint."""
+    msg = pose_msg(frame_id, x, y, z)
+    msg.pose.orientation.w = 0.0
     return msg
 
 
@@ -293,3 +320,301 @@ def test_external_mode_still_checks_world_goals():
 
     node.robot_pos_w = [5.0, 3.0, 0.3]
     assert node._should_finish_single_goal() is False
+
+
+# ---------------------------------------------------------------------------
+# Near-goal in-place heading alignment (VLN points < 0.30 m)
+# ---------------------------------------------------------------------------
+
+def test_near_base_goal_enters_in_place_alignment_using_point_bearing():
+    node = make_node()
+    node._handle_base_frame_goal(pose_msg_no_heading('base_link', 0.2, 0.1, 0.0))
+
+    assert node.near_goal_align_active is True
+    assert node.near_goal_align_target_yaw == pytest.approx(
+        math.pi / 2 + math.atan2(0.1, 0.2))
+    # The latched world point stays available for logging/visualization.
+    assert node.target_pos_w is not None
+
+
+def test_near_base_goal_prefers_message_orientation():
+    node = make_node()
+    node._handle_base_frame_goal(pose_msg('base_link', 0.2, 0.1, 0.0, yaw=0.5))
+
+    assert node.near_goal_align_active is True
+    assert node.near_goal_align_target_yaw == pytest.approx(math.pi / 2 + 0.5)
+
+
+def test_far_base_goal_does_not_enter_in_place_alignment():
+    node = make_node()
+    node._handle_base_frame_goal(pose_msg_no_heading('base_link', 1.0, 0.0, 0.0))
+
+    assert node.near_goal_align_active is False
+    assert node.near_goal_align_target_yaw is None
+
+
+def test_near_align_hysteresis_until_exit_radius():
+    node = make_node()
+    node._handle_base_frame_goal(pose_msg_no_heading('base_link', 0.2, 0.0, 0.0))
+    assert node.near_goal_align_active is True
+
+    # Between enter (0.30 m) and exit (0.35 m): stay aligned.
+    node._handle_base_frame_goal(pose_msg_no_heading('base_link', 0.33, 0.0, 0.0))
+    assert node.near_goal_align_active is True
+
+    # Beyond the exit radius: hand the point back to the policy.
+    node._handle_base_frame_goal(pose_msg_no_heading('base_link', 0.40, 0.0, 0.0))
+    assert node.near_goal_align_active is False
+
+
+def test_near_align_deadband_ignores_small_heading_updates():
+    node = make_node()
+    node._handle_base_frame_goal(pose_msg_no_heading('base_link', 0.2, 0.0, 0.0))
+    initial_yaw = node.near_goal_align_target_yaw
+
+    # atan2(0.02, 0.2) = 0.0997 rad < 0.10 rad update deadband.
+    node._handle_base_frame_goal(pose_msg_no_heading('base_link', 0.2, 0.02, 0.0))
+    assert node.near_goal_align_target_yaw == pytest.approx(initial_yaw)
+
+    # atan2(0.1, 0.2) = 0.4636 rad > deadband: follow the new direction.
+    node._handle_base_frame_goal(pose_msg_no_heading('base_link', 0.2, 0.1, 0.0))
+    assert node.near_goal_align_target_yaw == pytest.approx(
+        math.pi / 2 + math.atan2(0.1, 0.2))
+
+
+def test_near_align_can_be_disabled():
+    node = make_node()
+    node.near_goal_align_enable = False
+    node._handle_base_frame_goal(pose_msg_no_heading('base_link', 0.2, 0.1, 0.0))
+
+    assert node.near_goal_align_active is False
+
+
+def test_absolute_goal_clears_near_align():
+    node = make_node()
+    node._handle_base_frame_goal(pose_msg_no_heading('base_link', 0.2, 0.0, 0.0))
+    assert node.near_goal_align_active is True
+
+    node.target_position_callback(pose_msg('world', 7.0, 8.0, 0.0))
+    assert node.near_goal_align_active is False
+    assert node.goal_is_relative is False
+
+
+class _Publisher:
+    def __init__(self):
+        self.msgs = []
+
+    def publish(self, msg):
+        self.msgs.append(msg)
+
+
+def _prepare_near_align_control(node, robot_yaw, target_yaw):
+    node.robot_orientation_w = [
+        math.cos(robot_yaw / 2.0), 0.0, 0.0, math.sin(robot_yaw / 2.0)
+    ]
+    node.near_goal_align_active = True
+    node.near_goal_align_target_yaw = target_yaw
+    node.near_goal_align_start_time = node.robot_odom_time
+    node.robot_frame_id = 'base'
+    node.cmd_vel_publisher = _Publisher()
+    node.cmd_vel_direct_publisher = _Publisher()
+    node.twist_marker_publisher = _Publisher()
+    node.visualization_manager = types.SimpleNamespace(
+        publish_twist_marker=lambda *args, **kwargs: None)
+    return node
+
+
+def test_near_align_commands_zero_linear_and_turns_in_place():
+    node = make_node()
+    _prepare_near_align_control(node, robot_yaw=0.0, target_yaw=math.pi / 2.0)
+    node.robot_odom_time = 10.1
+
+    node._handle_near_goal_alignment()
+
+    msg = node.cmd_vel_direct_publisher.msgs[-1]
+    assert msg.linear.x == 0.0
+    assert msg.linear.y == 0.0
+    assert msg.angular.z > 0.0
+
+
+def test_near_align_holds_zero_after_convergence():
+    node = make_node()
+    _prepare_near_align_control(node, robot_yaw=0.0, target_yaw=0.0)
+    node.robot_odom_time = 10.1
+
+    node._handle_near_goal_alignment()
+    node._handle_near_goal_alignment()
+
+    assert node.near_goal_align_done is True
+    msg = node.cmd_vel_direct_publisher.msgs[-1]
+    assert msg.linear.x == 0.0
+    assert msg.linear.y == 0.0
+    assert msg.angular.z == 0.0
+
+
+def test_near_align_timeout_holds_zero():
+    node = make_node()
+    _prepare_near_align_control(node, robot_yaw=0.0, target_yaw=math.pi / 2.0)
+    node.robot_odom_time = 10.0 + node.near_goal_align_timeout + 0.1
+
+    node._handle_near_goal_alignment()
+
+    assert node.near_goal_align_timed_out is True
+    msg = node.cmd_vel_direct_publisher.msgs[-1]
+    assert msg.linear.x == 0.0
+    assert msg.linear.y == 0.0
+    assert msg.angular.z == 0.0
+
+
+def test_near_goal_callback_then_control_publishes_no_translation():
+    node = make_node()
+    node._handle_base_frame_goal(pose_msg_no_heading('base_link', 0.2, 0.1, 0.0))
+    assert node.near_goal_align_active is True
+
+    node.robot_orientation_w = [1.0, 0.0, 0.0, 0.0]  # yaw 0, turn is now needed
+    node.robot_odom_time = 10.1
+    node.cmd_vel_publisher = _Publisher()
+    node.cmd_vel_direct_publisher = _Publisher()
+    node.twist_marker_publisher = _Publisher()
+    node.robot_frame_id = 'base'
+    node.visualization_manager = types.SimpleNamespace(
+        publish_twist_marker=lambda *args, **kwargs: None)
+
+    node._handle_near_goal_alignment()
+
+    msg = node.cmd_vel_direct_publisher.msgs[-1]
+    assert msg.linear.x == 0.0
+    assert msg.linear.y == 0.0
+    assert msg.angular.z > 0.0
+
+
+# ---------------------------------------------------------------------------
+# Entering the near-goal mode from the current robot-to-target distance
+# (one-shot VLN points that were far when they were received)
+# ---------------------------------------------------------------------------
+
+def _prepare_current_target(node, x, y, heading=None, has_heading=False):
+    node.robot_pos_w = [0.0, 0.0, 0.0]
+    node.robot_orientation_w = [1.0, 0.0, 0.0, 0.0]  # yaw 0
+    node.goal_is_relative = True
+    node.target_pos_w = [x, y, 0.0]
+    node.goal_has_heading = has_heading
+    node.target_yaw_w = heading
+
+
+def test_current_target_distance_enters_near_align_with_heading():
+    node = make_node()
+    _prepare_current_target(node, 0.2, 0.1, heading=math.pi / 2, has_heading=True)
+
+    assert node._maybe_enter_near_goal_align_from_target() is True
+    assert node.near_goal_align_active is True
+    assert node.near_goal_align_target_yaw == pytest.approx(math.pi / 2)
+
+
+def test_current_target_distance_uses_bearing_without_heading():
+    node = make_node()
+    _prepare_current_target(node, 0.2, 0.1, heading=0.0, has_heading=False)
+
+    assert node._maybe_enter_near_goal_align_from_target() is True
+    assert node.near_goal_align_target_yaw == pytest.approx(math.atan2(0.1, 0.2))
+
+
+def test_far_current_target_does_not_enter_near_align():
+    node = make_node()
+    _prepare_current_target(node, 1.0, 0.0, heading=math.pi / 2, has_heading=True)
+
+    assert node._maybe_enter_near_goal_align_from_target() is False
+    assert node.near_goal_align_active is False
+
+
+def test_world_goal_does_not_enter_near_align_from_current_target():
+    node = make_node()
+    _prepare_current_target(node, 0.2, 0.0, heading=math.pi / 2, has_heading=True)
+    node.goal_is_relative = False
+
+    assert node._maybe_enter_near_goal_align_from_target() is False
+    assert node.near_goal_align_active is False
+
+
+# ---------------------------------------------------------------------------
+# Released alignment + live parameter tuning
+# ---------------------------------------------------------------------------
+
+def test_near_align_releases_after_convergence_for_manual_rotation():
+    node = make_node()
+    _prepare_near_align_control(node, robot_yaw=0.0, target_yaw=0.0)
+    node.robot_odom_time = 10.1
+
+    node._handle_near_goal_alignment()
+    node._handle_near_goal_alignment()
+    assert node.near_goal_align_done is True
+
+    # Manual joystick rotation moves the robot 40° away from the target.
+    node.robot_orientation_w = [math.cos(0.35), 0.0, 0.0, math.sin(0.35)]
+    node.robot_odom_time = 10.6
+    node._handle_near_goal_alignment()
+
+    assert node.near_goal_align_done is True
+    msg = node.cmd_vel_direct_publisher.msgs[-1]
+    assert msg.linear.x == 0.0
+    assert msg.linear.y == 0.0
+    assert msg.angular.z == 0.0
+
+
+class _Param:
+    def __init__(self, name, value):
+        self.name = name
+        self.value = value
+
+
+def test_live_parameter_update_changes_radius():
+    node = make_node()
+    result = node._on_parameter_update([_Param('near_goal_align_radius', 0.20)])
+
+    assert result.successful is True
+    assert node.near_goal_align_radius == pytest.approx(0.20)
+    # Only the enter radius was given: the exit radius tightens to +0.10 m.
+    assert node.near_goal_align_exit_radius == pytest.approx(0.30)
+
+
+def test_live_parameter_update_keeps_explicit_exit_radius():
+    node = make_node()
+    result = node._on_parameter_update([
+        _Param('near_goal_align_radius', 0.15),
+        _Param('near_goal_align_exit_radius', 0.20),
+    ])
+
+    assert result.successful is True
+    assert node.near_goal_align_radius == pytest.approx(0.15)
+    assert node.near_goal_align_exit_radius == pytest.approx(0.20)
+
+
+def test_reduced_radius_lets_030_point_resume_policy():
+    node = make_node()
+    node._on_parameter_update([_Param('near_goal_align_radius', 0.15)])
+    assert node.near_goal_align_exit_radius == pytest.approx(0.25)
+
+    node._handle_base_frame_goal(pose_msg_no_heading('base_link', 0.10, 0.0, 0.0))
+    assert node.near_goal_align_active is True
+
+    node._handle_base_frame_goal(pose_msg_no_heading('base_link', 0.30, 0.0, 0.0))
+    assert node.near_goal_align_active is False
+
+
+def test_live_parameter_update_rejects_radius_above_exit():
+    node = make_node()
+    result = node._on_parameter_update([_Param('near_goal_align_radius', 0.40)])
+
+    assert result.successful is False
+    assert node.near_goal_align_radius == pytest.approx(0.30)
+
+
+def test_live_parameter_update_can_disable_and_reset():
+    node = make_node()
+    node.near_goal_align_active = True
+    node.near_goal_align_target_yaw = 1.0
+    result = node._on_parameter_update([_Param('near_goal_align_enable', False)])
+
+    assert result.successful is True
+    assert node.near_goal_align_enable is False
+    assert node.near_goal_align_active is False
