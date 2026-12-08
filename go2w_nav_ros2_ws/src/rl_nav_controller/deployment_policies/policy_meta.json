@@ -1,8 +1,8 @@
 {
-  "source_checkpoint": "/home/yichangfeng/sru-path-aware/IsaacLab/logs/rsl_rl/b2w_navigation_mdpo/2026-12-02_14-24-10_b2w_pathfix_v1p6_sigfix/model_5999.pt",
-  "iteration": 5999,
-  "num_actor_obs": 2657,
-  "num_critic_obs": 5794,
+  "source_checkpoint": "/home/yichangfeng/sru-path-aware/IsaacLab/logs/rsl_rl/go2w_navigation_mdpo_pathaware_v1p6/2026-12-07_19-20-07_go2w_v1p8_stairh010_bar3_obs16_r3/model_3998.pt",
+  "iteration": 3998,
+  "num_actor_obs": 2656,
+  "num_critic_obs": 5793,
   "num_actions": 3,
   "path_length": 80,
   "num_waypoints": 20,
@@ -27,7 +27,6 @@
     "projected_gravity:3",
     "last_action:3",
     "target_position:4",
-    "distance_to_path:1",
     "target_path:60",
     "target_path_local:20",
     "depth_image:2560"
