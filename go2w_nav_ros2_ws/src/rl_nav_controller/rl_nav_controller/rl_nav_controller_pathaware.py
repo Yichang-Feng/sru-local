@@ -5,7 +5,7 @@ Same role as the old ``rl_nav_controller_stairs`` node -- subscribe to the globa
 ``/cmd_vel`` and ``/local_planner/status`` -- but the observation and the policy are the
 path-aware pair:
 
-    obs 2657 = [proprio 17 | path 80 | depth 2560]
+    obs 2656 = [proprio 16 | path 80 | depth 2560]
     path 80  = [target_path 60 | target_path_local 20]        (see path_obs.py)
     policy.onnx      : obs -> pre-tanh action (3), with explicit h/c inputs and outputs
     vae_encoder.onnx : 1x1x40x64 depth -> 1x64x5x8 features, flattened to 2560
@@ -655,7 +655,6 @@ class PathAwareController(Node):
         obs = assemble_policy_obs(
             proprio12,
             goal_vector(goal_w, self.robot_pos_w, self.robot_quat_w),
-            step.distance_to_path,
             step.target_path,
             step.target_path_local,
             depth_embedding,

@@ -4,13 +4,16 @@ Pure NumPy: no ROS, no torch, no Isaac Sim. Copy this file next to a ROS 2 node 
 It reproduces, element for element, the path-derived observation terms the policy was trained
 on:
 
-    policy obs = [proprio 17 | path 80 | depth 2560]           (total 2657)
+    policy obs = [proprio 16 | path 80 | depth 2560]           (total 2656)
     path 80    = [global 15 points x 4 | local 5 points x 4]
 
-    #5 target_position       4    goal in base frame: unit direction (xyz), log(d + 1)
-    #6 distance_to_path      1    3D distance from the base to the coarse path polyline
-    #7 target_path          60    the whole route, 15 equal-arc-length points, base frame
-    #8 target_path_local    20    the next 2 m from `s_track`, 5 points, raw log(d + 1)
+    target_position       4    goal in base frame: unit direction (xyz), log(d + 1)
+    target_path          60    the whole route, 15 equal-arc-length points, base frame
+    target_path_local    20    the next 2 m from `s_track`, 5 points, raw log(d + 1)
+
+`distance_to_path` (the base's 3D offset from the polyline) is **not** an observation: the policy
+stopped consuming it on 2026-12-07, because on the robot it is only as good as the map<->odom
+alignment. `PathStep.distance_to_path` is still computed and exposed as a diagnostic.
 
 The authority for every number here is the simulation code (do not change one side alone):
 
@@ -103,9 +106,9 @@ PATH_FEATURES_PER_POINT = 4
 GLOBAL_PATH_DIM = NUM_COARSE_POINTS * PATH_FEATURES_PER_POINT  # 60
 LOCAL_PATH_DIM = NUM_LOCAL_POINTS * PATH_FEATURES_PER_POINT  # 20
 PATH_DIM = GLOBAL_PATH_DIM + LOCAL_PATH_DIM  # 80
-PROPRIO_DIM = 17  # 3 lin vel + 3 ang vel + 3 gravity + 3 last action + 4 goal + 1 distance
+PROPRIO_DIM = 16  # 3 lin vel + 3 ang vel + 3 gravity + 3 last action + 4 goal
 DEPTH_FEATURES = 64 * 5 * 8  # 2560 = VAE encoder output, flattened
-OBS_DIM = PROPRIO_DIM + PATH_DIM + DEPTH_FEATURES  # 2657
+OBS_DIM = PROPRIO_DIM + PATH_DIM + DEPTH_FEATURES  # 2656
 
 _EPS = 1e-9
 
@@ -425,29 +428,26 @@ def goal_vector(goal_w: np.ndarray, position_w: np.ndarray, orientation_w: np.nd
 def assemble_policy_obs(
     proprio: np.ndarray,
     target_position: np.ndarray,
-    distance_to_path: float,
     target_path: np.ndarray,
     target_path_local: np.ndarray,
     depth_image: np.ndarray,
 ) -> np.ndarray:
     """Concatenate the observation exactly as `ActorCriticSRU` slices it.
 
-    Layout: ``[proprio 17][target_path 60][target_path_local 20][depth 2560]``, where the
-    17 proprio values are ``[lin_vel 3][ang_vel 3][gravity 3][last_action 3][goal 4][distance 1]``.
-    `proprio` here is the 12-dim block (lin vel, ang vel, gravity, last action); the goal and the
-    path distance come in as their own arguments.
+    Layout: ``[proprio 16][target_path 60][target_path_local 20][depth 2560]``, where the
+    16 proprio values are ``[lin_vel 3][ang_vel 3][gravity 3][last_action 3][goal 4]``.
+    `proprio` here is the 12-dim block (lin vel, ang vel, gravity, last action); the goal comes in
+    as its own argument. `distance_to_path` is not part of the observation (2026-12-07).
     """
     proprio = np.asarray(proprio, dtype=np.float64).reshape(-1)
     target_position = np.asarray(target_position, dtype=np.float64).reshape(-1)
     target_path = np.asarray(target_path, dtype=np.float64).reshape(-1)
     target_path_local = np.asarray(target_path_local, dtype=np.float64).reshape(-1)
     depth_image = np.asarray(depth_image, dtype=np.float64).reshape(-1)
-    distance = np.asarray(distance_to_path, dtype=np.float64).reshape(-1)
 
     checks = [
-        ("proprio", proprio, PROPRIO_DIM - 4 - 1),
+        ("proprio", proprio, PROPRIO_DIM - 4),
         ("target_position", target_position, 4),
-        ("distance_to_path", distance, 1),
         ("target_path", target_path, GLOBAL_PATH_DIM),
         ("target_path_local", target_path_local, LOCAL_PATH_DIM),
         ("depth_image", depth_image, DEPTH_FEATURES),
@@ -457,7 +457,7 @@ def assemble_policy_obs(
             raise ValueError(f"{name} must have {expected} values, got {value.size}")
 
     obs = np.concatenate(
-        [proprio, target_position, distance, target_path, target_path_local, depth_image]
+        [proprio, target_position, target_path, target_path_local, depth_image]
     )
     assert obs.size == OBS_DIM, f"observation must have {OBS_DIM} values, got {obs.size}"
     return obs.astype(np.float32)
@@ -476,7 +476,8 @@ class PathStep:
     """Tracker position after this step's ratchet (m along the route)."""
 
     distance_to_path: float
-    """`distance_to_path` observation (3D, metres)."""
+    """3D distance (m) from the base to the closest point on the path - **diagnostic only**, it is
+    not part of the policy observation (removed 2026-12-07)."""
 
     target_path: np.ndarray
     """``(60,)`` global path observation."""
@@ -494,9 +495,8 @@ class PathObsBuilder:
         builder.set_path(planner_path_world, pose=(pos_w, quat_w))   # on a new segment
         while running:
             step = builder.step(pos_w, quat_w)                       # exactly once per 5 Hz tick
-            obs = assemble_policy_obs(proprio17, goal_vector(goal_w, pos_w, quat_w),
-                                      step.distance_to_path, step.target_path,
-                                      step.target_path_local, depth2560)
+            obs = assemble_policy_obs(proprio12, goal_vector(goal_w, pos_w, quat_w),
+                                      step.target_path, step.target_path_local, depth2560)
 
     `step` mutates the tracker, so call it **once** per control step (the simulation's
     `get_all_path_metrics` has the same non-idempotent contract).
