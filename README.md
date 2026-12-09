@@ -183,6 +183,7 @@ ros2 launch rl_nav_controller sru_local.launch.py
 
 - RealSense D435i 为默认相机，默认不启动 RViz。
 - 相对点距离（或机器狗到已锁存目标的当前距离）小于 `near_goal_align_radius`（默认 0.15 m）时不再运行策略跟随，只做**原地朝向对齐**（线速度为 0，不位移）：目标方向优先取消息里的相对朝向，否则取“指向该点的方向”；超过 `near_goal_align_exit_radius`（默认 0.20 m）才恢复策略跟随。一次性下发的较远目标（例如 1 m）在接近到 0.15 m 内也会自动切换，不需要再发新点。对齐收敛后进入保持状态，**不再按偏航误差反复纠偏**，因此可以用摇杆手动转身；只有收到明显不同的目标朝向（超过 `near_goal_align_update_deadband`）才会重新触发对齐。`near_goal_align_*` 参数支持 `ros2 param set` 在线调整；在线只改进入半径时，退出半径会自动收紧到不超过“进入半径 + 0.10 m”（除非同一次设置里显式给了退出半径），避免缩小阈值后旧的对齐状态仍按旧退出半径保持。该行为对 base 相对点生效，建议与 `goal_arrive_mode=external` 搭配，`internal` 模式可设 `near_goal_align_enable:=false` 保持原来的 0.10 m 位置到点逻辑。
+- 启动/加速时对策略输出的线速度做**软启动加速度限幅**（默认纵向 1.0 m/s²、横向 0.6 m/s²）：从原地转或停车状态恢复前进会平滑加速；减速、反向和刹停不经过限幅，仍然立即执行。参数 `soft_start_*` 支持 `ros2 param set` 在线调整。
 - 新的相对目标会覆盖上一目标，并按收到该消息时的机器人位姿重新锁定世界目标。
 - 手柄 B / `/motion_enabled=false` 是**底盘急停**：立即刹停，但导航状态保持 `running`（任务未中止）、路径/目标保留，且急停期间永不判 `failed`；只有 `/mission/control=pause` 才进入 `stopped`。手柄 A 清除急停并重新开始 4.0 s 停滞计时，此后 4.0s 无位移才进入 `failed`；`/mission/control=resume` 恢复 `stopped`。
 
@@ -350,6 +351,7 @@ Task Manager 当前接受以下最小 JSON schema：
 | SRU VLN 目标流看门狗 | 默认关闭 | 设为正值后，无新 base 目标超过该时间即刹停 |
 | SRU VLN 到点判定 | 默认 internal | `goal_arrive_mode=external` 时不做本节点到点判断，由上层通过 `/motion_enabled` 停止底盘 |
 | SRU VLN 近距原地对齐 | ≤0.15 m 进入，>0.20 m 退出 | 相对点进入半径后只做朝向对齐、不平移；容差 0.15 rad |
+| SRU 软启动加速度限幅 | 纵向 1.0 m/s²，横向 0.6 m/s² | 仅限制加速；减速、反向、刹停立即执行 |
 | Global Planner 搜索超时 | 3.0 s | 单请求超时；不是严格端到端硬实时上限 |
 | Global Planner 状态 | 事件式 | 无心跳；订阅端不得依靠固定周期判断在线 |
 | MapLoc 输入断流门槛 | 2.0 s | 停止发布 `succeed`，监控转为错误，禁止继续运动 |

@@ -16,6 +16,10 @@ rl_nav_controller:
     near_goal_align_tol: 0.15
     near_goal_align_update_deadband: 0.10
     near_goal_align_timeout: 10.0
+    # 启动/加速时的线加速度上限（m/s²）；减速、刹停不经过该限制。
+    soft_start_enable: true
+    soft_start_linear_accel: 1.0
+    soft_start_lateral_accel: 0.6
     goal_stream_timeout: 0.0
     depth_topic: /camera/depth/image_rect_raw
     min_depth: 0.15

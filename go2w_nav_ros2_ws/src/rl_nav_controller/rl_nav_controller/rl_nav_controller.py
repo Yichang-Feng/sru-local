@@ -402,6 +402,10 @@ class NavigationPolicyNode(Node):
         self.declare_parameter('camera_timeout', getattr(constants, 'CAMERA_TIMEOUT', 2.0))
         self.declare_parameter('goal_reached_timeout', getattr(constants, 'DEFAULT_GOAL_REACHED_TIMEOUT', 1.0))
         self.declare_parameter('report_failure', getattr(constants, 'REPORT_FAILURE', True))
+        # Soft start: limit only speed-up; deceleration/braking stays immediate.
+        self.declare_parameter('soft_start_enable', True)
+        self.declare_parameter('soft_start_linear_accel', 1.0)  # m/s^2
+        self.declare_parameter('soft_start_lateral_accel', 0.6)  # m/s^2
         self.declare_parameter('path_frame_id', '')
         self.declare_parameter('depth_topic', getattr(constants, 'DEFAULT_DEPTH_TOPIC', '/camera/depth/image_rect_raw'))
         self.declare_parameter('min_depth', float(min_depth))
@@ -462,6 +466,14 @@ class NavigationPolicyNode(Node):
         self.status_heartbeat_freq = float(self.get_parameter('status_heartbeat_frequency').value)
         self.camera_timeout = float(self.get_parameter('camera_timeout').value)
         self.goal_reached_timeout = float(self.get_parameter('goal_reached_timeout').value)
+        self.soft_start_enable = bool(self.get_parameter('soft_start_enable').value)
+        self.soft_start_linear_accel = float(self.get_parameter('soft_start_linear_accel').value)
+        self.soft_start_lateral_accel = float(self.get_parameter('soft_start_lateral_accel').value)
+        if self.soft_start_enable:
+            self.get_logger().info(
+                f'Soft-start: linear_accel<={self.soft_start_linear_accel:.2f}m/s² | '
+                f'lateral_accel<={self.soft_start_lateral_accel:.2f}m/s² (deceleration unchanged)'
+            )
         self.configured_path_frame_id = str(self.get_parameter('path_frame_id').value).strip()
         self.depth_topic = str(self.get_parameter('depth_topic').value).strip()
         self.min_depth = float(self.get_parameter('min_depth').value)
@@ -1355,64 +1367,98 @@ class NavigationPolicyNode(Node):
         new_tol = self.near_goal_align_tol
         new_deadband = self.near_goal_align_update_deadband
         new_timeout = self.near_goal_align_timeout
-        changed = False
+        new_soft_enable = self.soft_start_enable
+        new_soft_linear = self.soft_start_linear_accel
+        new_soft_lateral = self.soft_start_lateral_accel
+        near_changed = False
+        soft_changed = False
         radius_given = False
         exit_given = False
         for p in params:
             try:
                 if p.name == 'near_goal_align_enable':
                     new_enable = bool(p.value)
+                    near_changed = True
                 elif p.name == 'near_goal_align_radius':
                     new_radius = float(p.value)
                     radius_given = True
+                    near_changed = True
                 elif p.name == 'near_goal_align_exit_radius':
                     new_exit = float(p.value)
                     exit_given = True
+                    near_changed = True
                 elif p.name == 'near_goal_align_tol':
                     new_tol = float(p.value)
+                    near_changed = True
                 elif p.name == 'near_goal_align_update_deadband':
                     new_deadband = float(p.value)
+                    near_changed = True
                 elif p.name == 'near_goal_align_timeout':
                     new_timeout = float(p.value)
+                    near_changed = True
+                elif p.name == 'soft_start_enable':
+                    new_soft_enable = bool(p.value)
+                    soft_changed = True
+                elif p.name == 'soft_start_linear_accel':
+                    new_soft_linear = float(p.value)
+                    soft_changed = True
+                elif p.name == 'soft_start_lateral_accel':
+                    new_soft_lateral = float(p.value)
+                    soft_changed = True
                 else:
                     continue
             except (TypeError, ValueError) as exc:
                 return SetParametersResult(
                     successful=False, reason=f'invalid value for {p.name}: {exc}')
-            changed = True
 
-        if not changed:
+        if not near_changed and not soft_changed:
             return SetParametersResult(successful=True)
-        if new_exit <= new_radius:
-            return SetParametersResult(
-                successful=False,
-                reason='near_goal_align_exit_radius must be greater than near_goal_align_radius')
 
-        # Tuning only the enter radius should not leave the exit radius far
-        # above it: while active, the exit radius is what decides whether a
-        # new point stays in in-place alignment.
-        exit_clamped = False
-        max_exit = new_radius + constants.NEAR_GOAL_ALIGN_MAX_HYSTERESIS
-        if radius_given and not exit_given and new_exit > max_exit:
-            new_exit = max_exit
-            exit_clamped = True
+        if near_changed:
+            if new_exit <= new_radius:
+                return SetParametersResult(
+                    successful=False,
+                    reason='near_goal_align_exit_radius must be greater than near_goal_align_radius')
 
-        self.near_goal_align_enable = new_enable
-        self.near_goal_align_radius = new_radius
-        self.near_goal_align_exit_radius = new_exit
-        self.near_goal_align_tol = new_tol
-        self.near_goal_align_update_deadband = new_deadband
-        self.near_goal_align_timeout = new_timeout
-        if not new_enable and getattr(self, 'near_goal_align_active', False):
-            self._reset_near_goal_align()
-        clamp_str = ' (exit auto-clamped)' if exit_clamped else ''
-        self.get_logger().info(
-            f'[VLN NearAlign] live params: enable={new_enable} | '
-            f'radius={new_radius:.2f}m | exit={new_exit:.2f}m{clamp_str} | '
-            f'tol={np.degrees(new_tol):.1f}° | '
-            f'update_deadband={np.degrees(new_deadband):.1f}° | '
-            f'timeout={new_timeout:.1f}s'
-        )
+            # Tuning only the enter radius should not leave the exit radius far
+            # above it: while active, the exit radius is what decides whether a
+            # new point stays in in-place alignment.
+            exit_clamped = False
+            max_exit = new_radius + constants.NEAR_GOAL_ALIGN_MAX_HYSTERESIS
+            if radius_given and not exit_given and new_exit > max_exit:
+                new_exit = max_exit
+                exit_clamped = True
+
+            self.near_goal_align_enable = new_enable
+            self.near_goal_align_radius = new_radius
+            self.near_goal_align_exit_radius = new_exit
+            self.near_goal_align_tol = new_tol
+            self.near_goal_align_update_deadband = new_deadband
+            self.near_goal_align_timeout = new_timeout
+            if not new_enable and getattr(self, 'near_goal_align_active', False):
+                self._reset_near_goal_align()
+            clamp_str = ' (exit auto-clamped)' if exit_clamped else ''
+            self.get_logger().info(
+                f'[VLN NearAlign] live params: enable={new_enable} | '
+                f'radius={new_radius:.2f}m | exit={new_exit:.2f}m{clamp_str} | '
+                f'tol={np.degrees(new_tol):.1f}° | '
+                f'update_deadband={np.degrees(new_deadband):.1f}° | '
+                f'timeout={new_timeout:.1f}s'
+            )
+
+        if soft_changed:
+            if new_soft_linear < 0.0 or new_soft_lateral < 0.0:
+                return SetParametersResult(
+                    successful=False,
+                    reason='soft_start accel limits must be non-negative')
+            self.soft_start_enable = new_soft_enable
+            self.soft_start_linear_accel = new_soft_linear
+            self.soft_start_lateral_accel = new_soft_lateral
+            self.get_logger().info(
+                f'[SoftStart] live params: enable={new_soft_enable} | '
+                f'linear_accel={new_soft_linear:.2f}m/s² | '
+                f'lateral_accel={new_soft_lateral:.2f}m/s²'
+            )
         return SetParametersResult(successful=True)
 
     def _reset_near_goal_align(self, reset_policy_state=True):
@@ -1961,6 +2007,42 @@ class NavigationPolicyNode(Node):
         # 4) Everything is ready → run policy
         self.generate_cmd_vel()
 
+    def _limit_start_acceleration(self, cmd):
+        """Limit speed-up only; deceleration and braking stay immediate.
+
+        The policy can jump from a stationary in-place turn to ~1 m/s within
+        one 5 Hz cycle; the low-pass filter barely damps linear x (coefficient
+        0.9). This asymmetric slew limit clamps changes that increase speed,
+        while slowing down, stopping and reversing pass through unchanged.
+        """
+        out = np.array(cmd, dtype=float)
+        if not self.soft_start_enable or out.size < 2:
+            return out
+        dt = 1.0 / max(float(self.control_frequency), 1e-3)
+        limits = (self.soft_start_linear_accel, self.soft_start_lateral_accel)
+        limited = False
+        for i, limit in enumerate(limits):
+            if limit <= 0.0:
+                continue
+            prev = float(self.prev_cmd[i])
+            target = float(out[i])
+            # Only speed-up is limited; braking or reversing is immediate.
+            if prev * target < 0.0 or abs(target) <= abs(prev):
+                continue
+            max_step = limit * dt
+            delta = target - prev
+            if abs(delta) > max_step:
+                out[i] = prev + math.copysign(max_step, delta)
+                limited = True
+        if limited:
+            self.get_logger().info(
+                f'[SoftStart] Ramping model cmd: vx={out[0]:.2f}, vy={out[1]:.2f} '
+                f'(linear<={self.soft_start_linear_accel:.2f}m/s², '
+                f'lateral<={self.soft_start_lateral_accel:.2f}m/s²)',
+                throttle_duration_sec=1.0
+            )
+        return out
+
     def generate_cmd_vel(self):
         """Generate and publish velocity command from policy network."""
         # Visualize moving goal marker
@@ -2225,12 +2307,15 @@ class NavigationPolicyNode(Node):
         filter_coef = np.array(constants.LOW_PASS_FILTER_COEF)
         # Low-pass filter on model command
         filt_model = filter_coef * model_cmd + (1 - filter_coef) * self.prev_cmd
+        # Soft start: limit speed-up only, so starting/accelerating is smooth
+        # while braking and stopping remain immediate.
+        limited_model = self._limit_start_acceleration(filt_model)
         # Add joystick inputs without filtering
-        twist.linear.x = float(filt_model[0]) + self.joy_linear_x
-        twist.linear.y = float(filt_model[1]) + self.joy_linear_y
-        twist.angular.z = float(filt_model[2]) + self.joy_angular_z
+        twist.linear.x = float(limited_model[0]) + self.joy_linear_x
+        twist.linear.y = float(limited_model[1]) + self.joy_linear_y
+        twist.angular.z = float(limited_model[2]) + self.joy_angular_z
         # Update previous filtered command
-        self.prev_cmd = filt_model
+        self.prev_cmd = limited_model
         self.cmd_vel_publisher.publish(twist)
         self.cmd_vel_direct_publisher.publish(twist)
 

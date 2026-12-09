@@ -15,6 +15,7 @@ import sys
 import time
 import types
 
+import numpy as np
 import pytest
 
 pytest.importorskip('rclpy')
@@ -116,6 +117,11 @@ def make_node(yaw=math.pi / 2.0):
     node.terminal_heading_max_vel = 0.45
     node.terminal_heading_timeout = 5.0
     node.terminal_heading_stable_frames = 2
+
+    node.control_frequency = 5.0
+    node.soft_start_enable = True
+    node.soft_start_linear_accel = 1.0
+    node.soft_start_lateral_accel = 0.6
 
     node.state = NavState.IDLE
     node.error_msg = ''
@@ -618,3 +624,63 @@ def test_live_parameter_update_can_disable_and_reset():
     assert result.successful is True
     assert node.near_goal_align_enable is False
     assert node.near_goal_align_active is False
+
+
+# ---------------------------------------------------------------------------
+# Soft start: limit speed-up only, keep stopping immediate
+# ---------------------------------------------------------------------------
+
+def test_soft_start_limits_forward_acceleration():
+    node = make_node()
+    node.prev_cmd = np.zeros(3)
+
+    out = node._limit_start_acceleration(np.array([1.2, 0.0, -0.3]))
+
+    assert out[0] == pytest.approx(1.0 * 0.2)  # max_linear_accel * dt
+    assert out[1] == pytest.approx(0.0)
+    assert out[2] == pytest.approx(-0.3)       # angular passthrough
+
+
+def test_soft_start_limits_lateral_acceleration():
+    node = make_node()
+    node.prev_cmd = np.zeros(3)
+
+    out = node._limit_start_acceleration(np.array([0.0, 1.0, 0.0]))
+
+    assert out[1] == pytest.approx(0.6 * 0.2)
+
+
+def test_soft_start_does_not_limit_deceleration():
+    node = make_node()
+    node.prev_cmd = np.array([1.0, 0.0, 0.0])
+
+    out = node._limit_start_acceleration(np.array([0.2, 0.0, 0.0]))
+
+    assert out[0] == pytest.approx(0.2)
+
+
+def test_soft_start_does_not_limit_reversal():
+    node = make_node()
+    node.prev_cmd = np.array([1.0, 0.0, 0.0])
+
+    out = node._limit_start_acceleration(np.array([-0.5, 0.0, 0.0]))
+
+    assert out[0] == pytest.approx(-0.5)
+
+
+def test_soft_start_can_be_disabled():
+    node = make_node()
+    node.soft_start_enable = False
+    node.prev_cmd = np.zeros(3)
+
+    out = node._limit_start_acceleration(np.array([1.2, 0.0, 0.0]))
+
+    assert out[0] == pytest.approx(1.2)
+
+
+def test_soft_start_live_parameter_update():
+    node = make_node()
+    result = node._on_parameter_update([_Param('soft_start_linear_accel', 0.5)])
+
+    assert result.successful is True
+    assert node.soft_start_linear_accel == pytest.approx(0.5)

@@ -35,3 +35,14 @@ def test_local_profile_declares_vln_defaults():
     assert 'depth_topic: /camera/depth/image_rect_raw' in text
     assert 'near_goal_align_radius: 0.15' in text
     assert 'near_goal_align_exit_radius: 0.20' in text
+
+
+def test_local_launch_and_profile_expose_soft_start():
+    launch_text = (ROOT / 'launch' / 'sru_local.launch.py').read_text(encoding='utf-8')
+    config_text = (ROOT / 'config' / 'local.yaml').read_text(encoding='utf-8')
+    assert "'soft_start_enable'" in launch_text
+    assert "'soft_start_linear_accel'" in launch_text
+    assert "'soft_start_lateral_accel'" in launch_text
+    assert 'soft_start_enable: true' in config_text
+    assert 'soft_start_linear_accel: 1.0' in config_text
+    assert 'soft_start_lateral_accel: 0.6' in config_text

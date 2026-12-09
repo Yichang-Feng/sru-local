@@ -69,6 +69,18 @@ def generate_launch_description():
         'near_goal_align_timeout',
         default_value='10.0',
         description='原地对齐超时 (s)，超时后保持零速等待上层停止')
+    soft_start_enable_arg = DeclareLaunchArgument(
+        'soft_start_enable',
+        default_value='true',
+        description='启动/加速时限制线加速度，减速与刹停不受限')
+    soft_start_linear_accel_arg = DeclareLaunchArgument(
+        'soft_start_linear_accel',
+        default_value='1.0',
+        description='纵向加速度上限 (m/s²)')
+    soft_start_lateral_accel_arg = DeclareLaunchArgument(
+        'soft_start_lateral_accel',
+        default_value='0.6',
+        description='横向加速度上限 (m/s²)')
 
     # ------------------------------------------------------------------
     # 感知 / 里程计参数
@@ -120,6 +132,9 @@ def generate_launch_description():
             'near_goal_align_tol': PythonExpression(["float('", LaunchConfiguration('near_goal_align_tol'), "')"]),
             'near_goal_align_update_deadband': PythonExpression(["float('", LaunchConfiguration('near_goal_align_update_deadband'), "')"]),
             'near_goal_align_timeout': PythonExpression(["float('", LaunchConfiguration('near_goal_align_timeout'), "')"]),
+            'soft_start_enable': PythonExpression(["'true' == '", LaunchConfiguration('soft_start_enable'), "'"]),
+            'soft_start_linear_accel': PythonExpression(["float('", LaunchConfiguration('soft_start_linear_accel'), "')"]),
+            'soft_start_lateral_accel': PythonExpression(["float('", LaunchConfiguration('soft_start_lateral_accel'), "')"]),
             # 感知 / 里程计
             'depth_topic': LaunchConfiguration('depth_topic'),
             'min_depth': PythonExpression(["float('", LaunchConfiguration('min_depth'), "')"]),
@@ -147,6 +162,9 @@ def generate_launch_description():
         near_goal_align_tol_arg,
         near_goal_align_update_deadband_arg,
         near_goal_align_timeout_arg,
+        soft_start_enable_arg,
+        soft_start_linear_accel_arg,
+        soft_start_lateral_accel_arg,
         depth_topic_arg,
         min_depth_arg,
         max_depth_arg,

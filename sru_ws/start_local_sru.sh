@@ -25,6 +25,8 @@
 #   ./start_local_sru.sh --goal-arrive 0.15        # 指定 VLN 相对点的位置到点半径 (默认 10cm)
 #   ./start_local_sru.sh --near-align-radius 0.18  # 进入原地朝向对齐的相对点半径 (默认 15cm)
 #   ./start_local_sru.sh --no-near-align           # 关闭近距原地对齐，近点仍交给策略跟随
+#   ./start_local_sru.sh --soft-start-accel 0.8    # 启动/加速纵向加速度上限 (默认 1.0 m/s²)
+#   ./start_local_sru.sh --no-soft-start           # 关闭软启动限幅
 #   ./start_local_sru.sh --external-arrive         # 不做本节点位置到点判断，由上层判定到点并通过 /motion_enabled 停止底盘
 #   ./start_local_sru.sh --policy-path /path/to/model.onnx  # 指定自定义策略模型（默认用仓库自带 deployment_policies/nav_policy.onnx）
 #
@@ -60,6 +62,10 @@ NEAR_GOAL_ALIGN_EXIT_RADIUS="0.20"
 NEAR_ALIGN_EXIT_MARGIN="0.05"
 NEAR_ALIGN_RADIUS_GIVEN="false"
 NEAR_ALIGN_EXIT_GIVEN="false"
+# 启动/加速软限幅（减速、刹停不经过）
+SOFT_START_ENABLE="true"
+SOFT_START_LINEAR_ACCEL="1.0"
+SOFT_START_LATERAL_ACCEL="0.6"
 # 到点判定:
 #   internal = 本节点按 BASE_GOAL_ARRIVE 判断到点并刹停 (默认)
 #   external = 不做本节点到点判断，由上层判定后通过 /motion_enabled 停止底盘
@@ -120,6 +126,18 @@ while [[ $# -gt 0 ]]; do
             NEAR_ALIGN_EXIT_GIVEN="true"
             shift 2
             ;;
+        --no-soft-start)
+            SOFT_START_ENABLE="false"
+            shift
+            ;;
+        --soft-start-accel)
+            SOFT_START_LINEAR_ACCEL="$2"
+            shift 2
+            ;;
+        --soft-start-lateral-accel)
+            SOFT_START_LATERAL_ACCEL="$2"
+            shift 2
+            ;;
         --external-arrive|--vln-arrive)
             # 到点由上层判定并停止底盘，本节点不做位置到点判断
             GOAL_ARRIVE_MODE="external"
@@ -148,6 +166,7 @@ echo -e "${CYAN}   感知相机: ${GREEN}${CAMERA_TYPE}${CYAN} (可通过 --zed 
 echo -e "${CYAN}   控制对齐: ${GREEN}按 [B] 停止刹停，按 [A] 启动/恢复运动${CYAN}                  ${NC}"
 echo -e "${CYAN}   目标模式: ${GREEN}${GOAL_FRAME_MODE}${CYAN} (base=VLN 相对点，按位置 ${BASE_GOAL_ARRIVE}m 到点) ${NC}"
 echo -e "${CYAN}   近距原地对齐: ${GREEN}${NEAR_GOAL_ALIGN_ENABLE}${CYAN} (进入 ${NEAR_GOAL_ALIGN_RADIUS}m / 退出 ${NEAR_GOAL_ALIGN_EXIT_RADIUS}m，只转向不平移) ${NC}"
+echo -e "${CYAN}   软启动限幅: ${GREEN}${SOFT_START_ENABLE}${CYAN} (纵向 ${SOFT_START_LINEAR_ACCEL}m/s² / 横向 ${SOFT_START_LATERAL_ACCEL}m/s²，刹停不限) ${NC}"
 echo -e "${CYAN}   无新点看门狗: ${GREEN}${GOAL_STREAM_TIMEOUT}s${CYAN} (0=关闭)${NC}"
 echo -e "${CYAN}   RViz 可视化: ${GREEN}${ENABLE_RVIZ}${CYAN} (--vln 模式默认关闭)${NC}"
 echo -e "${CYAN}   到点判定: ${GREEN}${GOAL_ARRIVE_MODE}${CYAN} (internal=本节点按位置 ${BASE_GOAL_ARRIVE}m 到点; external=由上层判定后通过 /motion_enabled 停止底盘)${NC}"
@@ -647,6 +666,9 @@ if [ -n "$SRC_SCRIPT" ]; then
       -p near_goal_align_enable:=${NEAR_GOAL_ALIGN_ENABLE} \
       -p near_goal_align_radius:=${NEAR_GOAL_ALIGN_RADIUS} \
       -p near_goal_align_exit_radius:=${NEAR_GOAL_ALIGN_EXIT_RADIUS} \
+      -p soft_start_enable:=${SOFT_START_ENABLE} \
+      -p soft_start_linear_accel:=${SOFT_START_LINEAR_ACCEL} \
+      -p soft_start_lateral_accel:=${SOFT_START_LATERAL_ACCEL} \
       -r /dlio/odom_node/odom:=/lio/robo/odom \
       -r /path_manager/path_manager_ros/nav_vel:=/cmd_vel
     RET_CODE=$?
@@ -665,6 +687,9 @@ else
       -p near_goal_align_enable:=${NEAR_GOAL_ALIGN_ENABLE} \
       -p near_goal_align_radius:=${NEAR_GOAL_ALIGN_RADIUS} \
       -p near_goal_align_exit_radius:=${NEAR_GOAL_ALIGN_EXIT_RADIUS} \
+      -p soft_start_enable:=${SOFT_START_ENABLE} \
+      -p soft_start_linear_accel:=${SOFT_START_LINEAR_ACCEL} \
+      -p soft_start_lateral_accel:=${SOFT_START_LATERAL_ACCEL} \
       -r /dlio/odom_node/odom:=/lio/robo/odom \
       -r /path_manager/path_manager_ros/nav_vel:=/cmd_vel
     RET_CODE=$?

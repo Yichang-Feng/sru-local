@@ -189,6 +189,13 @@ set in the same request), so an already latched alignment does not keep
 holding beyond the new threshold. Disable the feature with
 `near_goal_align_enable:=false`.
 
+A soft-start limiter caps speed-up of the model command (default 1.0 m/s²
+longitudinal, 0.6 m/s² lateral), so leaving an in-place turn or starting from
+a stop does not jump to full speed in one 5 Hz cycle. Deceleration, reversing
+and braking bypass the limiter and stay immediate. Tune it live with
+`soft_start_linear_accel` / `soft_start_lateral_accel`, or disable it with
+`soft_start_enable:=false`.
+
 ```bash
 ros2 topic pub /goal_pose geometry_msgs/PoseStamped "{
   header: {frame_id: 'base_link'},
