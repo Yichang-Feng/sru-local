@@ -13,6 +13,8 @@
 
 默认参数即标准 VLN 部署值：/goal_pose 一律按相对 base 的点处理、10 cm 位置到点、
 RealSense D435i 深度话题、启动时只置 /startNavi（不自动打开 /motion_enabled）。
+策略输出整形默认采用 B6（lateral_velocity_scale=0.2、angular_velocity_scale=0.3），
+用于抑制单点模式的 S 形与航向摆动；需要复现历史行为可显式传 0.6 / 1.0。
 goal_arrive_mode:=external 时本节点不再做位置到点判断，持续跟随最新相对点，
 由上层判定到点后通过 /motion_enabled 停止底盘。
 相对点小于 near_goal_align_radius（默认 0.15 m）时只做原地朝向对齐、不平移：
@@ -81,6 +83,22 @@ def generate_launch_description():
         'soft_start_lateral_accel',
         default_value='0.6',
         description='横向加速度上限 (m/s²)')
+    lateral_velocity_scale_arg = DeclareLaunchArgument(
+        'lateral_velocity_scale',
+        default_value='0.2',
+        description='策略输出 vy 缩放（单点默认 B6=0.2；历史默认 0.6）')
+    lateral_velocity_limit_arg = DeclareLaunchArgument(
+        'lateral_velocity_limit',
+        default_value='0.0',
+        description='策略输出 |vy| 限幅 (m/s)，<=0 关闭')
+    angular_velocity_scale_arg = DeclareLaunchArgument(
+        'angular_velocity_scale',
+        default_value='0.3',
+        description='策略输出 wz 缩放（单点默认 B6=0.3；历史默认 1.0）')
+    angular_velocity_limit_arg = DeclareLaunchArgument(
+        'angular_velocity_limit',
+        default_value='0.0',
+        description='策略输出 |wz| 限幅 (rad/s)，<=0 关闭')
 
     # ------------------------------------------------------------------
     # 感知 / 里程计参数
@@ -135,6 +153,10 @@ def generate_launch_description():
             'soft_start_enable': PythonExpression(["'true' == '", LaunchConfiguration('soft_start_enable'), "'"]),
             'soft_start_linear_accel': PythonExpression(["float('", LaunchConfiguration('soft_start_linear_accel'), "')"]),
             'soft_start_lateral_accel': PythonExpression(["float('", LaunchConfiguration('soft_start_lateral_accel'), "')"]),
+            'lateral_velocity_scale': PythonExpression(["float('", LaunchConfiguration('lateral_velocity_scale'), "')"]),
+            'lateral_velocity_limit': PythonExpression(["float('", LaunchConfiguration('lateral_velocity_limit'), "')"]),
+            'angular_velocity_scale': PythonExpression(["float('", LaunchConfiguration('angular_velocity_scale'), "')"]),
+            'angular_velocity_limit': PythonExpression(["float('", LaunchConfiguration('angular_velocity_limit'), "')"]),
             # 感知 / 里程计
             'depth_topic': LaunchConfiguration('depth_topic'),
             'min_depth': PythonExpression(["float('", LaunchConfiguration('min_depth'), "')"]),
@@ -165,6 +187,10 @@ def generate_launch_description():
         soft_start_enable_arg,
         soft_start_linear_accel_arg,
         soft_start_lateral_accel_arg,
+        lateral_velocity_scale_arg,
+        lateral_velocity_limit_arg,
+        angular_velocity_scale_arg,
+        angular_velocity_limit_arg,
         depth_topic_arg,
         min_depth_arg,
         max_depth_arg,

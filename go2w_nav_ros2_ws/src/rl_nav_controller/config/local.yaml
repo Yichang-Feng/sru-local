@@ -20,6 +20,13 @@ rl_nav_controller:
     soft_start_enable: true
     soft_start_linear_accel: 1.0
     soft_start_lateral_accel: 0.6
+    # 策略输出整形（单点默认 B6，2026-12-14 实机 A/B 选定）：
+    # vy_scale=0.2, wz_scale=0.3 相对历史默认(0.6/1.0)显著降低 S 形与航向摆动；
+    # limit<=0 表示关闭限幅。均支持 ros2 param set 在线调整。
+    lateral_velocity_scale: 0.2
+    lateral_velocity_limit: 0.0
+    angular_velocity_scale: 0.3
+    angular_velocity_limit: 0.0
     goal_stream_timeout: 0.0
     depth_topic: /camera/depth/image_rect_raw
     min_depth: 0.15

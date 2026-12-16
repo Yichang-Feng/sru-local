@@ -185,6 +185,8 @@ ros2 launch rl_nav_controller sru_local.launch.py
 - 相对点距离（或机器狗到已锁存目标的当前距离）小于 `near_goal_align_radius`（默认 0.15 m）时不再运行策略跟随，只做**原地朝向对齐**（线速度为 0，不位移）：目标方向优先取消息里的相对朝向，否则取“指向该点的方向”；超过 `near_goal_align_exit_radius`（默认 0.20 m）才恢复策略跟随。一次性下发的较远目标（例如 1 m）在接近到 0.15 m 内也会自动切换，不需要再发新点。对齐收敛后进入保持状态，**不再按偏航误差反复纠偏**，因此可以用摇杆手动转身；只有收到明显不同的目标朝向（超过 `near_goal_align_update_deadband`）才会重新触发对齐。`near_goal_align_*` 参数支持 `ros2 param set` 在线调整；在线只改进入半径时，退出半径会自动收紧到不超过“进入半径 + 0.10 m”（除非同一次设置里显式给了退出半径），避免缩小阈值后旧的对齐状态仍按旧退出半径保持。该行为对 base 相对点生效，建议与 `goal_arrive_mode=external` 搭配，`internal` 模式可设 `near_goal_align_enable:=false` 保持原来的 0.10 m 位置到点逻辑。
 - 启动/加速时对策略输出的线速度做**软启动加速度限幅**（默认纵向 1.0 m/s²、横向 0.6 m/s²）：从原地转或停车状态恢复前进会平滑加速；减速、反向和刹停不经过限幅，仍然立即执行。参数 `soft_start_*` 支持 `ros2 param set` 在线调整。
 - 新的相对目标会覆盖上一目标，并按收到该消息时的机器人位姿重新锁定世界目标。
+- 单点模式的 S 形/蛇形归因与数据记录：`./sru_ws/start_local_sru.sh --record --debug-trace` 会同时记录两路里程计、IMU、原始目标、策略每步输入输出与深度图；离线用 `python3 sru_ws/tools/analyze_sru_run.py <会话目录>` 分析。参数 `odom_twist_frame`（`world|base`）用于兼容不同 Super-LIO 版本；2026-12-10 在本机实测 `/lio/robo/odom` twist 为 world 系，默认 `world` 正确（`base` 为错误条件）；详见 `sru_ws/tools/README.md`。
+- 策略输出整形参数（在线可调；**单点默认采用 B6**）：`lateral_velocity_scale`（默认 0.2，乘在策略 `vy` 上）、`lateral_velocity_limit`（默认 0 关闭，低通/软启动后对 `|vy|` 限幅 m/s）、`angular_velocity_scale`（默认 0.3，低通前等比缩放策略 `wz`）、`angular_velocity_limit`（默认 0 关闭，对 `|wz|` 限幅 rad/s）。2026-12-14 实机 3 m 正前方 A/B（B6 相对历史默认 0.6/1.0）：横向 RMS 0.185→0.108 m（−42%）、机器人航向摆幅 38.8→22.8°（−41%）、实际 `wz` RMS 27.1→13.1°/s（−52%）、峰值 53.3→24.8°/s（−53%）、偏航角加速度 140→75°/s²（−46%），到达时间 3.50→3.79 s（+0.3 s）；绕障仍可完成但转向变慢。复现历史行为请显式传 `--lateral-velocity-scale 0.6 --angular-velocity-scale 1.0`。各轮 A/B 记录与 B3 备选见 `sru_ws/tools/TEST_PLAN_S_WAVE.md`。
 - 手柄 B / `/motion_enabled=false` 是**底盘急停**：立即刹停，但导航状态保持 `running`（任务未中止）、路径/目标保留，且急停期间永不判 `failed`；只有 `/mission/control=pause` 才进入 `stopped`。手柄 A 清除急停并重新开始 4.0 s 停滞计时，此后 4.0s 无位移才进入 `failed`；`/mission/control=resume` 恢复 `stopped`。
 
 单点目标示例：
@@ -396,6 +398,11 @@ Task Manager 当前接受以下最小 JSON schema：
 - `go2w_nav_ros2_ws/src/rl_nav_controller/rl_nav_controller/stairs_depth_processor.py`
 - `sru_ws/start_local_sru.sh`
 - `sru_ws/start_global_sru.sh`
+- `sru_ws/tools/sru_record.py`
+- `sru_ws/tools/analyze_sru_run.py`
+- `sru_ws/tools/README.md`
+- `sru_ws/tools/TEST_PLAN_S_WAVE.md`
+- `sru_ws/tools/sim_param_sweep.py`
 
 元仓库参考：
 

@@ -406,6 +406,30 @@ class NavigationPolicyNode(Node):
         self.declare_parameter('soft_start_enable', True)
         self.declare_parameter('soft_start_linear_accel', 1.0)  # m/s^2
         self.declare_parameter('soft_start_lateral_accel', 0.6)  # m/s^2
+        # Policy output post-processing (live tunable).
+        # Single-point defaults are the "B6" setting chosen by the 2026-12-14
+        # real-robot A/B tests (3 m straight goal, 3+ runs each):
+        #   vy_scale=0.2, wz_scale=0.3  -> lateral RMS -42%, robot yaw range -41%,
+        #   actual wz RMS -52%, peak -53%, yaw accel -46% vs historical defaults
+        #   (0.6 / 1.0), arrival time +0.3 s; obstacle avoidance still works.
+        #   lateral_velocity_limit : clamp |vy| after low-pass/soft-start, m/s; <=0 disables
+        #   angular_velocity_limit : clamp |wz| after low-pass/soft-start, rad/s; <=0 disables
+        # Scaling keeps the waveform shape (no extra phase lag); limits flat-top peaks.
+        self.declare_parameter('lateral_velocity_scale', 0.2)
+        self.declare_parameter('lateral_velocity_limit', 0.0)
+        self.declare_parameter('angular_velocity_scale', 0.3)
+        self.declare_parameter('angular_velocity_limit', 0.0)
+        # Frame of the odometry twist fed to the policy.
+        #   base  = use the message twist as-is (ROS standard: twist is in
+        #           child_frame_id; Super-LIO odometryTwists() publishes base axes)
+        #   world = historical behaviour: treat the twist as world-frame and
+        #           rotate it into base with the current orientation (double
+        #           rotation when the publisher already sends base axes)
+        self.declare_parameter('odom_twist_frame', 'world')  # world | base
+        # Publish a compact JSON trace of every policy step (inputs, raw action,
+        # filtered command) for offline attribution; see sru_ws/tools/.
+        self.declare_parameter('debug_policy_trace', False)
+        self.declare_parameter('debug_policy_trace_topic', '/sru/debug/policy_step')
         self.declare_parameter('path_frame_id', '')
         self.declare_parameter('depth_topic', getattr(constants, 'DEFAULT_DEPTH_TOPIC', '/camera/depth/image_rect_raw'))
         self.declare_parameter('min_depth', float(min_depth))
@@ -474,6 +498,43 @@ class NavigationPolicyNode(Node):
                 f'Soft-start: linear_accel<={self.soft_start_linear_accel:.2f}m/s² | '
                 f'lateral_accel<={self.soft_start_lateral_accel:.2f}m/s² (deceleration unchanged)'
             )
+        self.lateral_velocity_scale = float(self.get_parameter('lateral_velocity_scale').value)
+        self.lateral_velocity_limit = float(self.get_parameter('lateral_velocity_limit').value)
+        self.angular_velocity_scale = float(self.get_parameter('angular_velocity_scale').value)
+        self.angular_velocity_limit = float(self.get_parameter('angular_velocity_limit').value)
+        if self.lateral_velocity_scale < 0.0:
+            self.get_logger().warn(
+                f'Invalid lateral_velocity_scale={self.lateral_velocity_scale}; using 0.2.')
+            self.lateral_velocity_scale = 0.2
+        if self.angular_velocity_scale < 0.0:
+            self.get_logger().warn(
+                f'Invalid angular_velocity_scale={self.angular_velocity_scale}; using 0.3.')
+            self.angular_velocity_scale = 0.3
+        if self.lateral_velocity_limit < 0.0:
+            self.lateral_velocity_limit = 0.0
+        if self.angular_velocity_limit < 0.0:
+            self.angular_velocity_limit = 0.0
+        self.get_logger().info(
+            f'Policy output shaping: vy_scale={self.lateral_velocity_scale:.2f} '
+            f'vy_limit={self.lateral_velocity_limit:.2f}m/s | '
+            f'wz_scale={self.angular_velocity_scale:.2f} '
+            f'wz_limit={self.angular_velocity_limit:.2f}rad/s '
+            f'(0 limit = disabled)'
+        )
+        self.odom_twist_frame = str(self.get_parameter('odom_twist_frame').value).strip().lower()
+        if self.odom_twist_frame not in ('world', 'base'):
+            self.get_logger().warn(
+                f"Unknown odom_twist_frame '{self.odom_twist_frame}', falling back to 'world'.")
+            self.odom_twist_frame = 'world'
+        self.debug_policy_trace = bool(self.get_parameter('debug_policy_trace').value)
+        self.debug_policy_trace_topic = str(
+            self.get_parameter('debug_policy_trace_topic').value).strip() or '/sru/debug/policy_step'
+        self.get_logger().info(
+            f'Odom twist fed to policy as: {self.odom_twist_frame}-frame'
+            + (' (ROS child-frame twist is passed through)' if self.odom_twist_frame == 'base'
+               else ' (legacy: rotated by orientation; double rotation if publisher sends child axes)')
+        )
+        self.last_depth_stamp = 0.0
         self.configured_path_frame_id = str(self.get_parameter('path_frame_id').value).strip()
         self.depth_topic = str(self.get_parameter('depth_topic').value).strip()
         self.min_depth = float(self.get_parameter('min_depth').value)
@@ -550,6 +611,10 @@ class NavigationPolicyNode(Node):
         # Single publisher for all goal poses (moving goal, smart joystick, waypoints)
         self.goal_pose_publisher = self.create_publisher(
             PoseStamped, '/goal_pose', 1
+        )
+        # Optional per-policy-step trace for offline attribution (disabled by default).
+        self.policy_trace_publisher = self.create_publisher(
+            String, self.debug_policy_trace_topic, 10
         )
 
         # Global nav integration publishers (QoS: reliable + transient_local)
@@ -802,7 +867,9 @@ class NavigationPolicyNode(Node):
         ]
         self.robot_orientation_w = [_qw, _qx, _qy, _qz]
 
-        # 4) Extract raw linear & angular vel from odom (world‐frame)
+        # 4) Extract raw linear & angular vel from odom (child-frame twist).
+        #    ROS convention: odom.twist is expressed in child_frame_id axes;
+        #    Super-LIO's odometryTwists() publishes base-frame axes.
         self.linear_vel_w = [
             odom_msg.twist.twist.linear.x,
             odom_msg.twist.twist.linear.y,
@@ -813,9 +880,10 @@ class NavigationPolicyNode(Node):
             odom_msg.twist.twist.angular.y,
             odom_msg.twist.twist.angular.z
         ]
+        self.odom_twist_raw = list(self.linear_vel_w) + list(self.angular_vel_w)
 
-        # 5) Convert to base frame if not sim; else keep as‐is
-        if self.use_sim:
+        # 5) Feed the twist in the robot (base) frame to the policy.
+        if self.use_sim or self.odom_twist_frame == 'base':
             self.linear_vel = list(self.linear_vel_w)
             self.angular_vel = list(self.angular_vel_w)
         else:
@@ -1405,6 +1473,55 @@ class NavigationPolicyNode(Node):
                 elif p.name == 'soft_start_lateral_accel':
                     new_soft_lateral = float(p.value)
                     soft_changed = True
+                elif p.name == 'lateral_velocity_scale':
+                    value = float(p.value)
+                    if value < 0.0:
+                        return SetParametersResult(
+                            successful=False,
+                            reason='lateral_velocity_scale must be >= 0')
+                    self.lateral_velocity_scale = value
+                    self.get_logger().warn(
+                        f'[OutputShaping] lateral_velocity_scale={value:.2f}')
+                elif p.name == 'lateral_velocity_limit':
+                    value = float(p.value)
+                    if value < 0.0:
+                        return SetParametersResult(
+                            successful=False,
+                            reason='lateral_velocity_limit must be >= 0 (0 disables)')
+                    self.lateral_velocity_limit = value
+                    self.get_logger().warn(
+                        f'[OutputShaping] lateral_velocity_limit={value:.2f} m/s (0=off)')
+                elif p.name == 'angular_velocity_scale':
+                    value = float(p.value)
+                    if value < 0.0:
+                        return SetParametersResult(
+                            successful=False,
+                            reason='angular_velocity_scale must be >= 0')
+                    self.angular_velocity_scale = value
+                    self.get_logger().warn(
+                        f'[OutputShaping] angular_velocity_scale={value:.2f}')
+                elif p.name == 'angular_velocity_limit':
+                    value = float(p.value)
+                    if value < 0.0:
+                        return SetParametersResult(
+                            successful=False,
+                            reason='angular_velocity_limit must be >= 0 (0 disables)')
+                    self.angular_velocity_limit = value
+                    self.get_logger().warn(
+                        f'[OutputShaping] angular_velocity_limit={value:.2f} rad/s (0=off)')
+                elif p.name == 'odom_twist_frame':
+                    value = str(p.value).strip().lower()
+                    if value not in ('world', 'base'):
+                        return SetParametersResult(
+                            successful=False,
+                            reason="odom_twist_frame must be 'world' or 'base'")
+                    self.odom_twist_frame = value
+                    self.get_logger().warn(
+                        f'[OdomTwist] live change: policy velocity input frame = {value}')
+                elif p.name == 'debug_policy_trace':
+                    self.debug_policy_trace = bool(p.value)
+                    self.get_logger().info(
+                        f'[PolicyTrace] live change: debug_policy_trace={self.debug_policy_trace}')
                 else:
                     continue
             except (TypeError, ValueError) as exc:
@@ -1993,6 +2110,10 @@ class NavigationPolicyNode(Node):
             depth_array[close_mask] = self.min_depth
             depth_array[nan_mask] = self.min_depth
             self.depth_image = depth_array
+            self.last_depth_stamp = (
+                float(depth_msg.header.stamp.sec)
+                + float(depth_msg.header.stamp.nanosec) * 1e-9
+            )
         except Exception as e:
             self.get_logger().error(f'Error converting depth image: {e}')
             return
@@ -2276,6 +2397,7 @@ class NavigationPolicyNode(Node):
         curr_robot_pos = pos_for_tracking if (pos_for_tracking is not None) else self.robot_pos_w
         curr_robot_ori = ori_for_tracking if (ori_for_tracking is not None) else self.robot_orientation_w
 
+        last_action_in = list(self.last_action) if self.last_action is not None else None
         cmd, action, target_vec_b = self.model.predict(
             self.linear_vel,
             self.angular_vel,
@@ -2301,8 +2423,8 @@ class NavigationPolicyNode(Node):
         # Policy command (no joystick)
         model_cmd = np.array([
             cmd[0].item() * self.cmd_vel_ratio,
-            cmd[1].item() * self.cmd_vel_ratio * constants.LATERAL_VELOCITY_SCALE,
-            cmd[2].item() * self.cmd_vel_ratio
+            cmd[1].item() * self.cmd_vel_ratio * self.lateral_velocity_scale,
+            cmd[2].item() * self.cmd_vel_ratio * self.angular_velocity_scale
         ])
         filter_coef = np.array(constants.LOW_PASS_FILTER_COEF)
         # Low-pass filter on model command
@@ -2310,14 +2432,28 @@ class NavigationPolicyNode(Node):
         # Soft start: limit speed-up only, so starting/accelerating is smooth
         # while braking and stopping remain immediate.
         limited_model = self._limit_start_acceleration(filt_model)
+        # Optional output limits (0 disables). Applied after low-pass/soft-start
+        # and before joystick mixing, so manual teleop is never clamped.
+        if self.lateral_velocity_limit > 0.0:
+            lim = self.lateral_velocity_limit
+            limited_model[1] = float(np.clip(limited_model[1], -lim, lim))
+        if self.angular_velocity_limit > 0.0:
+            lim = self.angular_velocity_limit
+            limited_model[2] = float(np.clip(limited_model[2], -lim, lim))
         # Add joystick inputs without filtering
         twist.linear.x = float(limited_model[0]) + self.joy_linear_x
         twist.linear.y = float(limited_model[1]) + self.joy_linear_y
         twist.angular.z = float(limited_model[2]) + self.joy_angular_z
-        # Update previous filtered command
+        # Update previous command (post-clamp, avoids filter wind-up)
         self.prev_cmd = limited_model
         self.cmd_vel_publisher.publish(twist)
         self.cmd_vel_direct_publisher.publish(twist)
+
+        if self.debug_policy_trace:
+            self._publish_policy_trace(
+                curr_robot_pos, curr_robot_ori, target_vec_b,
+                last_action_in, action, cmd, limited_model, twist
+            )
 
         # Publish visualization markers
         self.visualization_manager.publish_twist_marker(
@@ -2338,6 +2474,56 @@ class NavigationPolicyNode(Node):
         )
         # Reset joystick deltas for next cycle
         self._reset_joystick()
+
+    # ------------------------------
+    # Optional policy-step trace (offline attribution)
+    # ------------------------------
+    def _publish_policy_trace(self, curr_robot_pos, curr_robot_ori, target_vec_b,
+                              last_action_in, action, cmd, limited_model, twist):
+        """Publish the exact policy inputs/outputs of this control step as JSON.
+
+        A recorder (sru_ws/tools/sru_record.py) pairs it with the depth frames
+        and the raw odometry, so a run can be replayed offline and the S-shaped
+        path attributed to policy inputs rather than guessed at.
+        """
+        def _vec(value):
+            if value is None:
+                return None
+            return [float(x) for x in np.ravel(value)]
+
+        trace = {
+            'wall': time.time(),
+            'odom_stamp': float(self.robot_odom_time),
+            'depth_stamp': float(self.last_depth_stamp),
+            'state': self.state.value,
+            'pos_w': _vec(curr_robot_pos),
+            'quat_w': _vec(curr_robot_ori),
+            'pos_map': _vec(getattr(self, 'robot_pos_map', None)),
+            'quat_map': _vec(getattr(self, 'robot_orientation_map', None)),
+            'target_w': _vec(self.target_pos_w),
+            'target_b': _vec(target_vec_b),
+            'target_dist': float(np.linalg.norm(np.ravel(target_vec_b))) if target_vec_b is not None else None,
+            'target_yaw': None if self.target_yaw_w is None else float(self.target_yaw_w),
+            'goal_is_relative': bool(self.goal_is_relative),
+            'goal_has_heading': bool(self.goal_has_heading),
+            'lin_vel': _vec(self.linear_vel),
+            'ang_vel': _vec(self.angular_vel),
+            'gravity': _vec(self.gravity_vector),
+            'odom_twist_raw': _vec(getattr(self, 'odom_twist_raw', None)),
+            'odom_twist_frame': self.odom_twist_frame,
+            'last_action_in': _vec(last_action_in),
+            'raw_action': _vec(action),
+            'cmd_model': _vec(cmd),
+            'cmd_filtered': _vec(limited_model),
+            'lateral_velocity_scale': float(self.lateral_velocity_scale),
+            'lateral_velocity_limit': float(self.lateral_velocity_limit),
+            'angular_velocity_scale': float(self.angular_velocity_scale),
+            'angular_velocity_limit': float(self.angular_velocity_limit),
+            'twist': [float(twist.linear.x), float(twist.linear.y), float(twist.angular.z)],
+            'near_align_active': bool(self.near_goal_align_active),
+            'motion_enabled': bool(getattr(self, 'chassis_motion_enabled', True)),
+        }
+        self.policy_trace_publisher.publish(String(data=json.dumps(trace, separators=(',', ':'))))
 
     # ------------------------------
     # "Base‐frame" velocity publisher (called from odom_callback)

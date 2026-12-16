@@ -30,6 +30,18 @@
 #   ./start_local_sru.sh --external-arrive         # 不做本节点位置到点判断，由上层判定到点并通过 /motion_enabled 停止底盘
 #   ./start_local_sru.sh --policy-path /path/to/model.onnx  # 指定自定义策略模型（默认用仓库自带 deployment_policies/nav_policy.onnx）
 #
+# 诊断实验（S 形绕行归因，详见 sru_ws/tools/README.md）：
+#   ./start_local_sru.sh --record --debug-trace --record-note straight_3m
+#       # 同时启动记录器，并让控制器发布每步策略输入/输出
+#   ./start_local_sru.sh --odom-twist-frame base   # A/B：修正策略速度观测坐标系
+#   ./start_local_sru.sh --odom-topic /loc/robo/odom  # A/B：改用地图定位里程计
+#   ./start_local_sru.sh --record --record-dir ~/sru_diagnostics --record-note baseline
+# 输出整形（单点默认 B6：vy_scale=0.2、wz_scale=0.3；抑制 S 形 / 航向摆动，
+# 详见 sru_ws/tools/TEST_PLAN_S_WAVE.md）：
+#   ./start_local_sru.sh --record --debug-trace --record-note straight_3m
+#   ./start_local_sru.sh --lateral-velocity-scale 0.6 --angular-velocity-scale 1.0  # 复现历史基线
+#   ./start_local_sru.sh --lateral-velocity-scale 0.0 --angular-velocity-scale 0.3  # 更强（转向更慢）
+#
 # 退出机制：按 Ctrl+C 自动安全关闭并终止所有后台进程，或在另一终端执行 ./stop_local_sru.sh
 # ==============================================================================
 
@@ -66,10 +78,28 @@ NEAR_ALIGN_EXIT_GIVEN="false"
 SOFT_START_ENABLE="true"
 SOFT_START_LINEAR_ACCEL="1.0"
 SOFT_START_LATERAL_ACCEL="0.6"
+# 策略输出整形（单点默认 B6，2026-12-14 实机 A/B 选定：vy 缩放 0.2、wz 缩放 0.3；
+# 限幅 0=关闭。复现历史行为可传 --lateral-velocity-scale 0.6 --angular-velocity-scale 1.0）
+LATERAL_VELOCITY_SCALE="0.2"
+LATERAL_VELOCITY_LIMIT="0.0"
+ANGULAR_VELOCITY_SCALE="0.3"
+ANGULAR_VELOCITY_LIMIT="0.0"
 # 到点判定:
 #   internal = 本节点按 BASE_GOAL_ARRIVE 判断到点并刹停 (默认)
 #   external = 不做本节点到点判断，由上层判定后通过 /motion_enabled 停止底盘
 GOAL_ARRIVE_MODE="internal"
+
+# 诊断记录与实验开关（详见 sru_ws/tools/README.md）
+RECORD_ENABLE="false"
+RECORD_DIR="sru_diagnostics"
+RECORD_NOTE=""
+RAW_DEPTH_HZ="0"
+DEBUG_POLICY_TRACE="false"
+# 策略速度观测的坐标系：world=历史行为（把 odom twist 当世界系再旋转一次），
+# base=按 ROS 标准直接使用 child-frame twist（Super-LIO 自 2026-11-16 起如此）。
+ODOM_TWIST_FRAME="world"
+# 控制器使用的里程计话题；A/B 时可切到 /loc/robo/odom（地图定位）。
+ODOM_TOPIC="/lio/robo/odom"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -138,6 +168,22 @@ while [[ $# -gt 0 ]]; do
             SOFT_START_LATERAL_ACCEL="$2"
             shift 2
             ;;
+        --lateral-velocity-scale)
+            LATERAL_VELOCITY_SCALE="$2"
+            shift 2
+            ;;
+        --lateral-velocity-limit)
+            LATERAL_VELOCITY_LIMIT="$2"
+            shift 2
+            ;;
+        --angular-velocity-scale)
+            ANGULAR_VELOCITY_SCALE="$2"
+            shift 2
+            ;;
+        --angular-velocity-limit)
+            ANGULAR_VELOCITY_LIMIT="$2"
+            shift 2
+            ;;
         --external-arrive|--vln-arrive)
             # 到点由上层判定并停止底盘，本节点不做位置到点判断
             GOAL_ARRIVE_MODE="external"
@@ -145,6 +191,34 @@ while [[ $# -gt 0 ]]; do
             ;;
         --arrive-mode)
             GOAL_ARRIVE_MODE="$2"
+            shift 2
+            ;;
+        --record)
+            RECORD_ENABLE="true"
+            shift
+            ;;
+        --record-dir)
+            RECORD_DIR="$2"
+            shift 2
+            ;;
+        --record-note)
+            RECORD_NOTE="$2"
+            shift 2
+            ;;
+        --raw-depth-hz)
+            RAW_DEPTH_HZ="$2"
+            shift 2
+            ;;
+        --debug-trace)
+            DEBUG_POLICY_TRACE="true"
+            shift
+            ;;
+        --odom-twist-frame)
+            ODOM_TWIST_FRAME="$2"
+            shift 2
+            ;;
+        --odom-topic)
+            ODOM_TOPIC="$2"
             shift 2
             ;;
         *)
@@ -167,6 +241,9 @@ echo -e "${CYAN}   控制对齐: ${GREEN}按 [B] 停止刹停，按 [A] 启动/�
 echo -e "${CYAN}   目标模式: ${GREEN}${GOAL_FRAME_MODE}${CYAN} (base=VLN 相对点，按位置 ${BASE_GOAL_ARRIVE}m 到点) ${NC}"
 echo -e "${CYAN}   近距原地对齐: ${GREEN}${NEAR_GOAL_ALIGN_ENABLE}${CYAN} (进入 ${NEAR_GOAL_ALIGN_RADIUS}m / 退出 ${NEAR_GOAL_ALIGN_EXIT_RADIUS}m，只转向不平移) ${NC}"
 echo -e "${CYAN}   软启动限幅: ${GREEN}${SOFT_START_ENABLE}${CYAN} (纵向 ${SOFT_START_LINEAR_ACCEL}m/s² / 横向 ${SOFT_START_LATERAL_ACCEL}m/s²，刹停不限) ${NC}"
+echo -e "${CYAN}   速度观测坐标系: ${GREEN}${ODOM_TWIST_FRAME}${CYAN} (base=按 ROS 标准直用 odom child twist; world=历史行为) ${NC}"
+echo -e "${CYAN}   输出整形: ${GREEN}vy_scale=${LATERAL_VELOCITY_SCALE} vy_limit=${LATERAL_VELOCITY_LIMIT}m/s wz_scale=${ANGULAR_VELOCITY_SCALE} wz_limit=${ANGULAR_VELOCITY_LIMIT}rad/s${CYAN} (limit=0 关闭) ${NC}"
+echo -e "${CYAN}   控制器里程计: ${GREEN}${ODOM_TOPIC}${CYAN}  诊断记录: ${GREEN}${RECORD_ENABLE}${CYAN} (目录 ${RECORD_DIR} / debug_trace=${DEBUG_POLICY_TRACE}) ${NC}"
 echo -e "${CYAN}   无新点看门狗: ${GREEN}${GOAL_STREAM_TIMEOUT}s${CYAN} (0=关闭)${NC}"
 echo -e "${CYAN}   RViz 可视化: ${GREEN}${ENABLE_RVIZ}${CYAN} (--vln 模式默认关闭)${NC}"
 echo -e "${CYAN}   到点判定: ${GREEN}${GOAL_ARRIVE_MODE}${CYAN} (internal=本节点按位置 ${BASE_GOAL_ARRIVE}m 到点; external=由上层判定后通过 /motion_enabled 停止底盘)${NC}"
@@ -333,12 +410,21 @@ cleanup() {
     # 非阻塞后台发布底盘制动锁与停止信号
     (ros2 topic pub /motion_enabled std_msgs/msg/Bool "{data: false}" --once >/dev/null 2>&1 &) || true
     (ros2 topic pub /startNavi std_msgs/msg/Bool "{data: false}" --once >/dev/null 2>&1 &) || true
+    # 记录器先礼后兵：SIGINT 让它 flush 并写 summary，再进入下面的 -9 清理
+    if [ -n "${RECORD_PID:-}" ] && kill -0 "$RECORD_PID" 2>/dev/null; then
+        kill -INT "$RECORD_PID" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$RECORD_PID" 2>/dev/null || break
+            sleep 0.2
+        done
+    fi
     for pid in "${PIDS[@]}"; do
         if kill -0 "$pid" 2>/dev/null; then
             kill -9 "$pid" 2>/dev/null || true
         fi
     done
     pkill -9 -f "rl_nav_controller" 2>/dev/null || true
+    pkill -9 -f "sru_record.py" 2>/dev/null || true
     pkill -9 -f "cmd_vel_bridge" 2>/dev/null || true
     pkill -9 -f "wireless_controller" 2>/dev/null || true
     pkill -9 -f "unitree_bridge" 2>/dev/null || true
@@ -601,6 +687,32 @@ if ! find_controller_python; then
 fi
 echo -e "${GREEN}[✓] 策略推理 Python: ${CTRL_PYTHON} (onnxruntime $(${CTRL_PYTHON} -c 'import onnxruntime;print(onnxruntime.__version__)' 2>/dev/null || echo '?'), device: $(onnx_device "${CTRL_PYTHON}"))${NC}"
 
+# --- 诊断记录器（可选）: 与控制器同时启动，Ctrl+C 时一并结束 ---
+if [ "$RECORD_ENABLE" = "true" ]; then
+    RECORD_SCRIPT="$REPO_ROOT/sru_ws/tools/sru_record.py"
+    if [ -f "$RECORD_SCRIPT" ]; then
+        mkdir -p "$RECORD_DIR"
+        RECORD_EXTRA_ARGS=()
+        if [ "$DEBUG_POLICY_TRACE" = "true" ]; then
+            RECORD_EXTRA_ARGS+=(--enable-debug)
+        fi
+        "$CTRL_PYTHON" -u "$RECORD_SCRIPT" \
+            --out "$RECORD_DIR" \
+            --note "$RECORD_NOTE" \
+            --depth-topic "$DEPTH_TOPIC" \
+            --min-depth "$CAMERA_MIN_DEPTH" \
+            --max-depth "$CAMERA_MAX_DEPTH" \
+            --raw-depth-hz "$RAW_DEPTH_HZ" \
+            "${RECORD_EXTRA_ARGS[@]}" > /tmp/sru_record.log 2>&1 &
+        RECORD_PID=$!
+        PIDS+=($RECORD_PID)
+        echo -e "${GREEN}[✓] 诊断记录器已启动 (pid=${RECORD_PID}, 目录=${RECORD_DIR}, 日志=/tmp/sru_record.log)${NC}"
+    else
+        echo -e "${YELLOW}[!] 未找到记录器: ${RECORD_SCRIPT}，跳过记录。${NC}"
+    fi
+fi
+
+
 # 前台运行 rl_nav_controller，保持用户能够实时观察策略推理输出
 POLICY_MODEL_ARG=()
 HAS_CUSTOM_POLICY=false
@@ -669,6 +781,13 @@ if [ -n "$SRC_SCRIPT" ]; then
       -p soft_start_enable:=${SOFT_START_ENABLE} \
       -p soft_start_linear_accel:=${SOFT_START_LINEAR_ACCEL} \
       -p soft_start_lateral_accel:=${SOFT_START_LATERAL_ACCEL} \
+      -p lateral_velocity_scale:=${LATERAL_VELOCITY_SCALE} \
+      -p lateral_velocity_limit:=${LATERAL_VELOCITY_LIMIT} \
+      -p angular_velocity_scale:=${ANGULAR_VELOCITY_SCALE} \
+      -p angular_velocity_limit:=${ANGULAR_VELOCITY_LIMIT} \
+      -p odom_twist_frame:=${ODOM_TWIST_FRAME} \
+      -p debug_policy_trace:=${DEBUG_POLICY_TRACE} \
+      -p odom_topic:=${ODOM_TOPIC} \
       -r /dlio/odom_node/odom:=/lio/robo/odom \
       -r /path_manager/path_manager_ros/nav_vel:=/cmd_vel
     RET_CODE=$?
@@ -690,6 +809,13 @@ else
       -p soft_start_enable:=${SOFT_START_ENABLE} \
       -p soft_start_linear_accel:=${SOFT_START_LINEAR_ACCEL} \
       -p soft_start_lateral_accel:=${SOFT_START_LATERAL_ACCEL} \
+      -p lateral_velocity_scale:=${LATERAL_VELOCITY_SCALE} \
+      -p lateral_velocity_limit:=${LATERAL_VELOCITY_LIMIT} \
+      -p angular_velocity_scale:=${ANGULAR_VELOCITY_SCALE} \
+      -p angular_velocity_limit:=${ANGULAR_VELOCITY_LIMIT} \
+      -p odom_twist_frame:=${ODOM_TWIST_FRAME} \
+      -p debug_policy_trace:=${DEBUG_POLICY_TRACE} \
+      -p odom_topic:=${ODOM_TOPIC} \
       -r /dlio/odom_node/odom:=/lio/robo/odom \
       -r /path_manager/path_manager_ros/nav_vel:=/cmd_vel
     RET_CODE=$?

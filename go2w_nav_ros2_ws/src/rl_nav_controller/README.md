@@ -196,6 +196,20 @@ and braking bypass the limiter and stay immediate. Tune it live with
 `soft_start_linear_accel` / `soft_start_lateral_accel`, or disable it with
 `soft_start_enable:=false`.
 
+Policy output shaping (single-point defaults selected by the 2026-12-14
+real-robot 3 m A/B tests, "B6"): `lateral_velocity_scale=0.2` scales the
+policy `vy`, and `angular_velocity_scale=0.3` scales `wz` before the existing
+low-pass. Relative to the historical 0.6 / 1.0 defaults this reduced lateral
+RMS by ~42%, robot yaw range by ~41%, actual yaw-rate RMS by ~52%, peak by
+~53% and yaw acceleration by ~46%, at the cost of ~0.3 s longer arrival and
+slower turns (obstacle avoidance still works). Optional hard limits
+`lateral_velocity_limit` (m/s) and `angular_velocity_limit` (rad/s) default
+to 0 (disabled); they are applied after the low-pass/soft-start and before
+joystick mixing. All four parameters can be changed live with
+`ros2 param set /navigation_policy_node <name> <value>`; pass
+`--lateral-velocity-scale 0.6 --angular-velocity-scale 1.0` to
+`start_local_sru.sh` to reproduce the historical baseline.
+
 ```bash
 ros2 topic pub /goal_pose geometry_msgs/PoseStamped "{
   header: {frame_id: 'base_link'},
