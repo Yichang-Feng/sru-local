@@ -99,6 +99,10 @@ def generate_launch_description():
         'angular_velocity_limit',
         default_value='0.0',
         description='策略输出 |wz| 限幅 (rad/s)，<=0 关闭')
+    backward_velocity_limit_arg = DeclareLaunchArgument(
+        'backward_velocity_limit',
+        default_value='0.1',
+        description='策略输出后退速度限幅（正值幅值，m/s；默认 0.1 即 vx >= -0.1 m/s，0 关闭）')
 
     # ------------------------------------------------------------------
     # 感知 / 里程计参数
@@ -157,6 +161,7 @@ def generate_launch_description():
             'lateral_velocity_limit': PythonExpression(["float('", LaunchConfiguration('lateral_velocity_limit'), "')"]),
             'angular_velocity_scale': PythonExpression(["float('", LaunchConfiguration('angular_velocity_scale'), "')"]),
             'angular_velocity_limit': PythonExpression(["float('", LaunchConfiguration('angular_velocity_limit'), "')"]),
+            'backward_velocity_limit': PythonExpression(["float('", LaunchConfiguration('backward_velocity_limit'), "')"]),
             # 感知 / 里程计
             'depth_topic': LaunchConfiguration('depth_topic'),
             'min_depth': PythonExpression(["float('", LaunchConfiguration('min_depth'), "')"]),
@@ -191,6 +196,7 @@ def generate_launch_description():
         lateral_velocity_limit_arg,
         angular_velocity_scale_arg,
         angular_velocity_limit_arg,
+        backward_velocity_limit_arg,
         depth_topic_arg,
         min_depth_arg,
         max_depth_arg,

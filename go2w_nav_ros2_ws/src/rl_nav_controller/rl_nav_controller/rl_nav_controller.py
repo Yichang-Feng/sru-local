@@ -414,11 +414,16 @@ class NavigationPolicyNode(Node):
         #   (0.6 / 1.0), arrival time +0.3 s; obstacle avoidance still works.
         #   lateral_velocity_limit : clamp |vy| after low-pass/soft-start, m/s; <=0 disables
         #   angular_velocity_limit : clamp |wz| after low-pass/soft-start, rad/s; <=0 disables
+        #   backward_velocity_limit : clamp -vx (max reverse speed magnitude) after
+        #                             low-pass/soft-start, m/s; <=0 disables. The depth
+        #                             camera cannot see behind/sideways, so reverse is
+        #                             blind; default 0.1 caps reverse at -0.1 m/s.
         # Scaling keeps the waveform shape (no extra phase lag); limits flat-top peaks.
         self.declare_parameter('lateral_velocity_scale', 0.2)
         self.declare_parameter('lateral_velocity_limit', 0.0)
         self.declare_parameter('angular_velocity_scale', 0.3)
         self.declare_parameter('angular_velocity_limit', 0.0)
+        self.declare_parameter('backward_velocity_limit', 0.1)
         # Frame of the odometry twist fed to the policy.
         #   base  = use the message twist as-is (ROS standard: twist is in
         #           child_frame_id; Super-LIO odometryTwists() publishes base axes)
@@ -502,6 +507,7 @@ class NavigationPolicyNode(Node):
         self.lateral_velocity_limit = float(self.get_parameter('lateral_velocity_limit').value)
         self.angular_velocity_scale = float(self.get_parameter('angular_velocity_scale').value)
         self.angular_velocity_limit = float(self.get_parameter('angular_velocity_limit').value)
+        self.backward_velocity_limit = float(self.get_parameter('backward_velocity_limit').value)
         if self.lateral_velocity_scale < 0.0:
             self.get_logger().warn(
                 f'Invalid lateral_velocity_scale={self.lateral_velocity_scale}; using 0.2.')
@@ -514,11 +520,14 @@ class NavigationPolicyNode(Node):
             self.lateral_velocity_limit = 0.0
         if self.angular_velocity_limit < 0.0:
             self.angular_velocity_limit = 0.0
+        if self.backward_velocity_limit < 0.0:
+            self.backward_velocity_limit = 0.0
         self.get_logger().info(
             f'Policy output shaping: vy_scale={self.lateral_velocity_scale:.2f} '
             f'vy_limit={self.lateral_velocity_limit:.2f}m/s | '
             f'wz_scale={self.angular_velocity_scale:.2f} '
-            f'wz_limit={self.angular_velocity_limit:.2f}rad/s '
+            f'wz_limit={self.angular_velocity_limit:.2f}rad/s | '
+            f'vx_back_limit={self.backward_velocity_limit:.2f}m/s '
             f'(0 limit = disabled)'
         )
         self.odom_twist_frame = str(self.get_parameter('odom_twist_frame').value).strip().lower()
@@ -1509,6 +1518,15 @@ class NavigationPolicyNode(Node):
                     self.angular_velocity_limit = value
                     self.get_logger().warn(
                         f'[OutputShaping] angular_velocity_limit={value:.2f} rad/s (0=off)')
+                elif p.name == 'backward_velocity_limit':
+                    value = float(p.value)
+                    if value < 0.0:
+                        return SetParametersResult(
+                            successful=False,
+                            reason='backward_velocity_limit must be >= 0 (magnitude, e.g. 0.1 caps vx at -0.1 m/s; 0 disables)')
+                    self.backward_velocity_limit = value
+                    self.get_logger().warn(
+                        f'[OutputShaping] backward_velocity_limit={value:.2f} m/s (vx >= -{value:.2f}; 0=off)')
                 elif p.name == 'odom_twist_frame':
                     value = str(p.value).strip().lower()
                     if value not in ('world', 'base'):
@@ -2164,6 +2182,26 @@ class NavigationPolicyNode(Node):
             )
         return out
 
+    def _apply_output_limits(self, cmd):
+        """Clamp policy output components after low-pass/soft-start (0 disables).
+
+        vy and wz are symmetric magnitude limits; vx is only limited in the
+        reverse direction, since forward motion is guided by the front camera
+        while reverse is blind.
+        """
+        out = np.array(cmd, dtype=float)
+        if out.size < 3:
+            return out
+        if self.lateral_velocity_limit > 0.0:
+            lim = self.lateral_velocity_limit
+            out[1] = float(np.clip(out[1], -lim, lim))
+        if self.angular_velocity_limit > 0.0:
+            lim = self.angular_velocity_limit
+            out[2] = float(np.clip(out[2], -lim, lim))
+        if self.backward_velocity_limit > 0.0:
+            out[0] = max(float(out[0]), -self.backward_velocity_limit)
+        return out
+
     def generate_cmd_vel(self):
         """Generate and publish velocity command from policy network."""
         # Visualize moving goal marker
@@ -2434,12 +2472,7 @@ class NavigationPolicyNode(Node):
         limited_model = self._limit_start_acceleration(filt_model)
         # Optional output limits (0 disables). Applied after low-pass/soft-start
         # and before joystick mixing, so manual teleop is never clamped.
-        if self.lateral_velocity_limit > 0.0:
-            lim = self.lateral_velocity_limit
-            limited_model[1] = float(np.clip(limited_model[1], -lim, lim))
-        if self.angular_velocity_limit > 0.0:
-            lim = self.angular_velocity_limit
-            limited_model[2] = float(np.clip(limited_model[2], -lim, lim))
+        limited_model = self._apply_output_limits(limited_model)
         # Add joystick inputs without filtering
         twist.linear.x = float(limited_model[0]) + self.joy_linear_x
         twist.linear.y = float(limited_model[1]) + self.joy_linear_y
@@ -2519,6 +2552,7 @@ class NavigationPolicyNode(Node):
             'lateral_velocity_limit': float(self.lateral_velocity_limit),
             'angular_velocity_scale': float(self.angular_velocity_scale),
             'angular_velocity_limit': float(self.angular_velocity_limit),
+            'backward_velocity_limit': float(self.backward_velocity_limit),
             'twist': [float(twist.linear.x), float(twist.linear.y), float(twist.angular.z)],
             'near_align_active': bool(self.near_goal_align_active),
             'motion_enabled': bool(getattr(self, 'chassis_motion_enabled', True)),

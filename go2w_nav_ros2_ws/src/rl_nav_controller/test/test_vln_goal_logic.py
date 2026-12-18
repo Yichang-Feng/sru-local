@@ -122,6 +122,9 @@ def make_node(yaw=math.pi / 2.0):
     node.soft_start_enable = True
     node.soft_start_linear_accel = 1.0
     node.soft_start_lateral_accel = 0.6
+    node.lateral_velocity_limit = 0.0
+    node.angular_velocity_limit = 0.0
+    node.backward_velocity_limit = 0.1
 
     node.state = NavState.IDLE
     node.error_msg = ''
@@ -684,3 +687,52 @@ def test_soft_start_live_parameter_update():
 
     assert result.successful is True
     assert node.soft_start_linear_accel == pytest.approx(0.5)
+
+
+# ---------------------------------------------------------------------------
+# Backward velocity limit: clamp reverse vx only
+# ---------------------------------------------------------------------------
+
+def test_backward_limit_clamps_reverse_keeps_forward():
+    node = make_node()
+
+    out = node._apply_output_limits(np.array([0.8, 0.0, 0.0]))
+    assert out[0] == pytest.approx(0.8)
+
+    out = node._apply_output_limits(np.array([-0.6, 0.0, 0.0]))
+    assert out[0] == pytest.approx(-0.1)
+
+    out = node._apply_output_limits(np.array([-0.05, 0.0, 0.0]))
+    assert out[0] == pytest.approx(-0.05)
+
+
+def test_backward_limit_zero_disables():
+    node = make_node()
+    node.backward_velocity_limit = 0.0
+
+    out = node._apply_output_limits(np.array([-0.6, 0.0, 0.0]))
+    assert out[0] == pytest.approx(-0.6)
+
+
+def test_output_limits_apply_vy_and_wz_independently():
+    node = make_node()
+    node.lateral_velocity_limit = 0.2
+    node.angular_velocity_limit = 0.3
+    node.backward_velocity_limit = 0.1
+
+    out = node._apply_output_limits(np.array([-0.5, 0.9, -0.8]))
+    assert out[0] == pytest.approx(-0.1)
+    assert out[1] == pytest.approx(0.2)
+    assert out[2] == pytest.approx(-0.3)
+
+
+def test_backward_limit_live_parameter_update():
+    node = make_node()
+    result = node._on_parameter_update([_Param('backward_velocity_limit', 0.2)])
+
+    assert result.successful is True
+    assert node.backward_velocity_limit == pytest.approx(0.2)
+
+    result = node._on_parameter_update([_Param('backward_velocity_limit', -0.1)])
+    assert result.successful is False
+    assert node.backward_velocity_limit == pytest.approx(0.2)

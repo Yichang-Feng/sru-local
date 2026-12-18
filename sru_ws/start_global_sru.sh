@@ -7,6 +7,7 @@
 # 用法：
 #   ./start_global_sru.sh
 #   ./start_global_sru.sh report_failure:=true segment_arrive_threshold:=0.45
+#   ./start_global_sru.sh backward_velocity_limit:=0.1   # 后退限速（vx >= -0.1 m/s，默认 0.1；0 关闭）
 #   ./start_global_sru.sh --dry-run      # 只打印将要执行的命令
 
 set -euo pipefail

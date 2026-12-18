@@ -27,6 +27,9 @@ rl_nav_controller:
     lateral_velocity_limit: 0.0
     angular_velocity_scale: 0.3
     angular_velocity_limit: 0.0
+    # 后退速度限幅（正值幅值，m/s；0.1 表示 vx >= -0.1 m/s；0 关闭）。
+    # 深度相机看不到身后/身侧，后退是盲动，限速以减轻狭窄空间盲退碰墙。
+    backward_velocity_limit: 0.1
     goal_stream_timeout: 0.0
     depth_topic: /camera/depth/image_rect_raw
     min_depth: 0.15

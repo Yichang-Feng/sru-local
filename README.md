@@ -186,7 +186,7 @@ ros2 launch rl_nav_controller sru_local.launch.py
 - 启动/加速时对策略输出的线速度做**软启动加速度限幅**（默认纵向 1.0 m/s²、横向 0.6 m/s²）：从原地转或停车状态恢复前进会平滑加速；减速、反向和刹停不经过限幅，仍然立即执行。参数 `soft_start_*` 支持 `ros2 param set` 在线调整。
 - 新的相对目标会覆盖上一目标，并按收到该消息时的机器人位姿重新锁定世界目标。
 - 单点模式的 S 形/蛇形归因与数据记录：`./sru_ws/start_local_sru.sh --record --debug-trace` 会同时记录两路里程计、IMU、原始目标、策略每步输入输出与深度图；离线用 `python3 sru_ws/tools/analyze_sru_run.py <会话目录>` 分析。参数 `odom_twist_frame`（`world|base`）用于兼容不同 Super-LIO 版本；2026-12-10 在本机实测 `/lio/robo/odom` twist 为 world 系，默认 `world` 正确（`base` 为错误条件）；详见 `sru_ws/tools/README.md`。
-- 策略输出整形参数（在线可调；**单点默认采用 B6**）：`lateral_velocity_scale`（默认 0.2，乘在策略 `vy` 上）、`lateral_velocity_limit`（默认 0 关闭，低通/软启动后对 `|vy|` 限幅 m/s）、`angular_velocity_scale`（默认 0.3，低通前等比缩放策略 `wz`）、`angular_velocity_limit`（默认 0 关闭，对 `|wz|` 限幅 rad/s）。2026-12-14 实机 3 m 正前方 A/B（B6 相对历史默认 0.6/1.0）：横向 RMS 0.185→0.108 m（−42%）、机器人航向摆幅 38.8→22.8°（−41%）、实际 `wz` RMS 27.1→13.1°/s（−52%）、峰值 53.3→24.8°/s（−53%）、偏航角加速度 140→75°/s²（−46%），到达时间 3.50→3.79 s（+0.3 s）；绕障仍可完成但转向变慢。复现历史行为请显式传 `--lateral-velocity-scale 0.6 --angular-velocity-scale 1.0`。各轮 A/B 记录与 B3 备选见 `sru_ws/tools/TEST_PLAN_S_WAVE.md`。
+- 策略输出整形参数（在线可调；**单点默认采用 B6**）：`lateral_velocity_scale`（默认 0.2，乘在策略 `vy` 上）、`lateral_velocity_limit`（默认 0 关闭，低通/软启动后对 `|vy|` 限幅 m/s）、`angular_velocity_scale`（默认 0.3，低通前等比缩放策略 `wz`）、`angular_velocity_limit`（默认 0 关闭，对 `|wz|` 限幅 rad/s）、`backward_velocity_limit`（默认 0.1，正值幅值 m/s，低通/软启动后将后退速度钳制为 `vx ≥ -0.1 m/s`，前向不限；0 关闭。深度相机看不到身后/身侧，后退是盲动，限速用于减轻狭窄空间盲退碰墙）。2026-12-14 实机 3 m 正前方 A/B（B6 相对历史默认 0.6/1.0）：横向 RMS 0.185→0.108 m（−42%）、机器人航向摆幅 38.8→22.8°（−41%）、实际 `wz` RMS 27.1→13.1°/s（−52%）、峰值 53.3→24.8°/s（−53%）、偏航角加速度 140→75°/s²（−46%），到达时间 3.50→3.79 s（+0.3 s）；绕障仍可完成但转向变慢。复现历史行为请显式传 `--lateral-velocity-scale 0.6 --angular-velocity-scale 1.0`。各轮 A/B 记录与 B3 备选见 `sru_ws/tools/TEST_PLAN_S_WAVE.md`。
 - 手柄 B / `/motion_enabled=false` 是**底盘急停**：立即刹停，但导航状态保持 `running`（任务未中止）、路径/目标保留，且急停期间永不判 `failed`；只有 `/mission/control=pause` 才进入 `stopped`。手柄 A 清除急停并重新开始 4.0 s 停滞计时，此后 4.0s 无位移才进入 `failed`；`/mission/control=resume` 恢复 `stopped`。
 
 单点目标示例：
@@ -238,6 +238,7 @@ ros2 launch rl_nav_controller sru_global.launch.py
 ### 3.4 两种模式的共同行为
 
 - 两种模式均使用同一套 ONNX 深度策略和 5 Hz 名义控制频率。
+- 两种模式都支持 `backward_velocity_limit`（正值幅值 m/s，默认 0.1，即后退速度钳制在 `-0.1 m/s`，前向不限，0 关闭）：单点由 `sru_local.launch.py` / `start_local_sru.sh --backward-velocity-limit` 传入，全局由 `sru_global.launch.py` / `start_global_sru.sh backward_velocity_limit:=...` 传入，节点内默认值一致。深度相机看不到身后与身侧，后退是盲动，限速用于减轻狭窄空间盲退碰墙。
 - 两种模式均通过 `/local_planner/status` 发布 `idle/running/stopped/goal_reached/error/failed`。
 - 两种模式均支持 `/motion_enabled`、手柄 A/B 和 `/mission/control` 控制。
 - 相机断流超过 2.0 s 时主动刹停并进入 `error`。

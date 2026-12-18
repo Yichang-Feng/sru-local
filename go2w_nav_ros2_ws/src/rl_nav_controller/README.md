@@ -205,7 +205,11 @@ RMS by ~42%, robot yaw range by ~41%, actual yaw-rate RMS by ~52%, peak by
 slower turns (obstacle avoidance still works). Optional hard limits
 `lateral_velocity_limit` (m/s) and `angular_velocity_limit` (rad/s) default
 to 0 (disabled); they are applied after the low-pass/soft-start and before
-joystick mixing. All four parameters can be changed live with
+joystick mixing. `backward_velocity_limit` (positive magnitude, m/s) defaults
+to 0.1 and clamps reverse `vx` to `-0.1 m/s` (forward motion is not limited;
+0 disables): the depth camera cannot see behind or sideways, so reverse motion
+is blind and is kept slow to soften collisions in tight spaces. All five
+parameters can be changed live with
 `ros2 param set /navigation_policy_node <name> <value>`; pass
 `--lateral-velocity-scale 0.6 --angular-velocity-scale 1.0` to
 `start_local_sru.sh` to reproduce the historical baseline.

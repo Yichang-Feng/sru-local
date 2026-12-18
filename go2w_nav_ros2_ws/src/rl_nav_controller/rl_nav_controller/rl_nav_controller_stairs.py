@@ -750,6 +750,7 @@ class StairsNavigationPolicyNode(NavigationPolicyNode):
 
         filter_coef = np.array(constants.LOW_PASS_FILTER_COEF)
         filt_model = filter_coef * model_cmd + (1 - filter_coef) * self.prev_cmd
+        filt_model = self._limit_backward_velocity(filt_model)
         twist.linear.x = float(filt_model[0]) + self.joy_linear_x
         twist.linear.y = float(filt_model[1]) + self.joy_linear_y
         twist.angular.z = float(filt_model[2]) + self.joy_angular_z

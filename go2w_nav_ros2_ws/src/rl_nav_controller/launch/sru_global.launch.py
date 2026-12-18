@@ -92,6 +92,9 @@ def generate_launch_description():
         'stair_up_lookahead_dist', default_value='0.45', description='上楼梯前瞻距离 (m)')
     terminal_align_enter_dist_arg = DeclareLaunchArgument(
         'terminal_align_enter_dist', default_value='0.50', description='允许进入终点转向对齐的距离 (m)')
+    backward_velocity_limit_arg = DeclareLaunchArgument(
+        'backward_velocity_limit', default_value='0.1',
+        description='策略输出后退速度限幅（正值幅值，m/s；默认 0.1 即 vx >= -0.1 m/s，0 关闭）')
 
     global_node = Node(
         package='rl_nav_controller',
@@ -141,6 +144,8 @@ def generate_launch_description():
                 ["float('", LaunchConfiguration('stair_up_lookahead_dist'), "')"]),
             'terminal_align_enter_dist': PythonExpression(
                 ["float('", LaunchConfiguration('terminal_align_enter_dist'), "')"]),
+            'backward_velocity_limit': PythonExpression(
+                ["float('", LaunchConfiguration('backward_velocity_limit'), "')"]),
         }],
         remappings=[
             ('/path_manager/path_manager_ros/nav_vel', LaunchConfiguration('cmd_vel_topic')),
@@ -175,5 +180,6 @@ def generate_launch_description():
         stair_lookahead_dist_arg,
         stair_up_lookahead_dist_arg,
         terminal_align_enter_dist_arg,
+        backward_velocity_limit_arg,
         global_node,
     ])

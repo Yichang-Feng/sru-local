@@ -54,13 +54,17 @@ def test_local_launch_and_profile_expose_output_shaping_defaults():
     config_text = (ROOT / 'config' / 'local.yaml').read_text(encoding='utf-8')
     source_text = (ROOT / 'rl_nav_controller' / 'rl_nav_controller.py').read_text(encoding='utf-8')
     for key in ('lateral_velocity_scale', 'lateral_velocity_limit',
-                'angular_velocity_scale', 'angular_velocity_limit'):
+                'angular_velocity_scale', 'angular_velocity_limit',
+                'backward_velocity_limit'):
         assert f"'{key}'" in launch_text
         assert f'{key}:' in config_text
         assert f"declare_parameter('{key}'" in source_text
     assert 'lateral_velocity_scale: 0.2' in config_text
     assert 'angular_velocity_scale: 0.3' in config_text
+    assert 'backward_velocity_limit: 0.1' in config_text
     assert "declare_parameter('lateral_velocity_scale', 0.2)" in source_text
     assert "declare_parameter('angular_velocity_scale', 0.3)" in source_text
+    assert "declare_parameter('backward_velocity_limit', 0.1)" in source_text
     assert "default_value='0.2'" in launch_text
     assert "default_value='0.3'" in launch_text
+    assert "default_value='0.1'" in launch_text

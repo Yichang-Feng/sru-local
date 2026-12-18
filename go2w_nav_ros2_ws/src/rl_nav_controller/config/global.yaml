@@ -30,3 +30,7 @@ rl_nav_controller:
     stair_up_lookahead_dist: 0.45
     terminal_align_enter_dist: 0.50
     terminal_align_abort_dist: 0.60
+    # 后退速度限幅（正值幅值，m/s；0.1 表示 vx >= -0.1 m/s；0 关闭）。
+    # 与单点模式共用同一参数名与默认值；深度相机看不到身后/身侧，
+    # 后退是盲动，限速以减轻狭窄空间盲退碰墙。
+    backward_velocity_limit: 0.1

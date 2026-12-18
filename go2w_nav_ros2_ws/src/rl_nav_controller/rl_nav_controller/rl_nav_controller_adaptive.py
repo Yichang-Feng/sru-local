@@ -410,6 +410,10 @@ class NavigationPolicyNode(Node):
         self.declare_parameter('corner_switch_thresh_deg', 25.0)
         self.declare_parameter('corner_switch_margin', 0.25)
         self.declare_parameter('door_speed_boost', 0.35)
+        # Reverse speed limit (positive magnitude, m/s; 0 disables). The depth
+        # camera cannot see behind or sideways, so reverse is blind; 0.1 caps
+        # vx at -0.1 m/s while leaving forward motion untouched.
+        self.declare_parameter('backward_velocity_limit', 0.1)
         self.declare_parameter('segment_arrive_threshold', getattr(constants, 'SEGMENT_ARRIVE_THRESHOLD', 0.20))
         self.declare_parameter('blocked_timeout', getattr(constants, 'BLOCKED_TIMEOUT', 4.0))
         self.declare_parameter('blocked_dist_threshold', getattr(constants, 'BLOCKED_DIST_THRESHOLD', 0.1))
@@ -466,6 +470,9 @@ class NavigationPolicyNode(Node):
         self.corner_switch_thresh_deg = float(self.get_parameter('corner_switch_thresh_deg').value)
         self.corner_switch_margin = float(self.get_parameter('corner_switch_margin').value)
         self.door_speed_boost = float(self.get_parameter('door_speed_boost').value)
+        self.backward_velocity_limit = float(self.get_parameter('backward_velocity_limit').value)
+        if self.backward_velocity_limit < 0.0:
+            self.backward_velocity_limit = 0.0
         self.report_failure = bool(self.get_parameter('report_failure').value)
         self.segment_arrive_threshold = float(self.get_parameter('segment_arrive_threshold').value)
         self.blocked_timeout = float(self.get_parameter('blocked_timeout').value)
@@ -1654,6 +1661,14 @@ class NavigationPolicyNode(Node):
         # 4) Everything is ready → run policy
         self.generate_cmd_vel()
 
+    def _limit_backward_velocity(self, cmd):
+        """Clamp reverse vx to -backward_velocity_limit (0 disables); forward is untouched."""
+        out = np.array(cmd, dtype=float)
+        limit = float(getattr(self, 'backward_velocity_limit', 0.1))
+        if limit > 0.0 and out.size > 0:
+            out[0] = max(float(out[0]), -limit)
+        return out
+
     def generate_cmd_vel(self):
         """Generate and publish velocity command from policy network."""
         # Visualize moving goal marker
@@ -1924,6 +1939,7 @@ class NavigationPolicyNode(Node):
         filter_coef = np.array(constants.LOW_PASS_FILTER_COEF)
         # Low-pass filter on model command
         filt_model = filter_coef * model_cmd + (1 - filter_coef) * self.prev_cmd
+        filt_model = self._limit_backward_velocity(filt_model)
         # Add joystick inputs without filtering
         twist.linear.x = float(filt_model[0]) + self.joy_linear_x
         twist.linear.y = float(filt_model[1]) + self.joy_linear_y

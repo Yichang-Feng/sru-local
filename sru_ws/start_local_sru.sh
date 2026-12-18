@@ -41,6 +41,7 @@
 #   ./start_local_sru.sh --record --debug-trace --record-note straight_3m
 #   ./start_local_sru.sh --lateral-velocity-scale 0.6 --angular-velocity-scale 1.0  # 复现历史基线
 #   ./start_local_sru.sh --lateral-velocity-scale 0.0 --angular-velocity-scale 0.3  # 更强（转向更慢）
+#   ./start_local_sru.sh --backward-velocity-limit 0.1   # 后退限速（vx >= -0.1 m/s，默认 0.1；0 关闭）
 #
 # 退出机制：按 Ctrl+C 自动安全关闭并终止所有后台进程，或在另一终端执行 ./stop_local_sru.sh
 # ==============================================================================
@@ -84,6 +85,9 @@ LATERAL_VELOCITY_SCALE="0.2"
 LATERAL_VELOCITY_LIMIT="0.0"
 ANGULAR_VELOCITY_SCALE="0.3"
 ANGULAR_VELOCITY_LIMIT="0.0"
+# 后退速度限幅（正值幅值，m/s；0.1 即 vx >= -0.1 m/s；0=关闭）。
+# 深度相机看不到身后/身侧，后退是盲动，限速以减轻狭窄空间盲退碰墙。
+BACKWARD_VELOCITY_LIMIT="0.1"
 # 到点判定:
 #   internal = 本节点按 BASE_GOAL_ARRIVE 判断到点并刹停 (默认)
 #   external = 不做本节点到点判断，由上层判定后通过 /motion_enabled 停止底盘
@@ -182,6 +186,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --angular-velocity-limit)
             ANGULAR_VELOCITY_LIMIT="$2"
+            shift 2
+            ;;
+        --backward-velocity-limit)
+            BACKWARD_VELOCITY_LIMIT="$2"
             shift 2
             ;;
         --external-arrive|--vln-arrive)
@@ -785,6 +793,7 @@ if [ -n "$SRC_SCRIPT" ]; then
       -p lateral_velocity_limit:=${LATERAL_VELOCITY_LIMIT} \
       -p angular_velocity_scale:=${ANGULAR_VELOCITY_SCALE} \
       -p angular_velocity_limit:=${ANGULAR_VELOCITY_LIMIT} \
+      -p backward_velocity_limit:=${BACKWARD_VELOCITY_LIMIT} \
       -p odom_twist_frame:=${ODOM_TWIST_FRAME} \
       -p debug_policy_trace:=${DEBUG_POLICY_TRACE} \
       -p odom_topic:=${ODOM_TOPIC} \
@@ -813,6 +822,7 @@ else
       -p lateral_velocity_limit:=${LATERAL_VELOCITY_LIMIT} \
       -p angular_velocity_scale:=${ANGULAR_VELOCITY_SCALE} \
       -p angular_velocity_limit:=${ANGULAR_VELOCITY_LIMIT} \
+      -p backward_velocity_limit:=${BACKWARD_VELOCITY_LIMIT} \
       -p odom_twist_frame:=${ODOM_TWIST_FRAME} \
       -p debug_policy_trace:=${DEBUG_POLICY_TRACE} \
       -p odom_topic:=${ODOM_TOPIC} \
