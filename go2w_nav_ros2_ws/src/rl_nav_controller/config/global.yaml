@@ -6,20 +6,21 @@ rl_nav_controller:
     stop_topic: /mission/control
     status_topic: /local_planner/status
     status_msgs_format: list
-    report_failure: false
+    report_failure: true
     cmd_vel_topic: /cmd_vel
     start_navi_topic: /startNavi
     motion_enable_topic: /motion_enabled
     odom_topic: /lio/robo/odom
     depth_topic: /camera/depth/image_rect_raw
-    min_depth: 0.25
+    min_depth: 0.15
     max_depth: 10.0
     auto_unlock_bridge: true
     lookahead_distance: 2.0
     lookahead_max: 2.0
     enable_adaptive_lookahead: true
-    adaptive_mode: both
+    adaptive_mode: curvature_only
     switch_mode: corner_dist
+    door_speed_boost: 0.0
     corner_switch_thresh_deg: 25.0
     corner_switch_margin: 0.25
     segment_arrive_threshold: 0.45

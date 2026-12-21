@@ -58,7 +58,7 @@ SRU 的典型数据链为：
 |---|---:|---|
 | 最大前瞻距离 `lookahead_max` | 2.0 m | `rl_nav_controller_adaptive.py`、`config/global.yaml` |
 | 最小前瞻距离 `lookahead_min` | 0.4 m | `rl_nav_controller_adaptive.py` |
-| 自适应输入 | 路径曲率 + 局部通道宽度 | `adaptive_mode: both` |
+| 自适应输入 | 路径曲率（`curvature_only`，避免深度窄门分支误触发） | `adaptive_mode: curvature_only` |
 | 转弯切换规则 | 到下一弯角的距离 `corner_dist` | `switch_mode: corner_dist` |
 | 弯角判定阈值 | 25°，保留 0.25 m 余量 | `corner_switch_thresh_deg`、`corner_switch_margin` |
 | 下行楼梯前瞻 | 0.40 m | `stair_lookahead_dist` |

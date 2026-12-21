@@ -72,3 +72,20 @@ def test_adaptive_backward_velocity_limit_clamps_reverse_only():
     node.backward_velocity_limit = 0.0
     out = node._limit_backward_velocity(np.array([-0.6, 0.0, 0.0]))
     assert out[0] == pytest.approx(-0.6)
+
+
+def test_global_defaults_match_tested_best_parameters():
+    """Global-mode defaults must match the field-verified start_nav.sh best params."""
+    launch_text = (ROOT / 'launch' / 'sru_global.launch.py').read_text(encoding='utf-8')
+    config_text = (ROOT / 'config' / 'global.yaml').read_text(encoding='utf-8')
+    adaptive_text = (ROOT / 'rl_nav_controller' / 'rl_nav_controller_adaptive.py').read_text(encoding='utf-8')
+    assert "'adaptive_mode', default_value='curvature_only'" in launch_text
+    assert "'report_failure', default_value='true'" in launch_text
+    assert "'min_depth', default_value='0.15'" in launch_text
+    assert "'door_speed_boost', default_value='0.0'" in launch_text
+    assert 'adaptive_mode: curvature_only' in config_text
+    assert 'report_failure: true' in config_text
+    assert 'min_depth: 0.15' in config_text
+    assert 'door_speed_boost: 0.0' in config_text
+    assert "declare_parameter('adaptive_mode', 'curvature_only')" in adaptive_text
+    assert "declare_parameter('door_speed_boost', 0.0)" in adaptive_text

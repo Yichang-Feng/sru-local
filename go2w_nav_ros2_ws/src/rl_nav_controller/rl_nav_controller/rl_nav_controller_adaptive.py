@@ -397,7 +397,7 @@ class NavigationPolicyNode(Node):
         self.declare_parameter('auto_unlock_bridge', True)
         self.declare_parameter('lookahead_distance', getattr(constants, 'LOOKAHEAD_DISTANCE', 2.0))
         self.declare_parameter('enable_adaptive_lookahead', True)
-        self.declare_parameter('adaptive_mode', 'both')
+        self.declare_parameter('adaptive_mode', 'curvature_only')
         self.declare_parameter('lookahead_min', 0.4)
         self.declare_parameter('lookahead_max', 2.0)
         self.declare_parameter('adaptive_window_dist', 1.6)
@@ -409,7 +409,7 @@ class NavigationPolicyNode(Node):
         self.declare_parameter('switch_mode', 'corner_dist')
         self.declare_parameter('corner_switch_thresh_deg', 25.0)
         self.declare_parameter('corner_switch_margin', 0.25)
-        self.declare_parameter('door_speed_boost', 0.35)
+        self.declare_parameter('door_speed_boost', 0.0)
         # Reverse speed limit (positive magnitude, m/s; 0 disables). The depth
         # camera cannot see behind or sideways, so reverse is blind; 0.1 caps
         # vx at -0.1 m/s while leaving forward motion untouched.

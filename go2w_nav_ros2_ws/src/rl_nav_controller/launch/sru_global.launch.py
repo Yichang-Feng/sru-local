@@ -36,8 +36,8 @@ def generate_launch_description():
         'status_msgs_format', default_value='list',
         description='状态 msgs 字段格式: list | string_brackets | empty_string')
     report_failure_arg = DeclareLaunchArgument(
-        'report_failure', default_value='false',
-        description='停滞时是否把状态置为 failed；默认 false（仅记录，不打断任务）')
+        'report_failure', default_value='true',
+        description='停滞时是否把状态置为 failed；默认 true（等价旧部署最佳参数 report_failure=true）')
 
     # ------------------------------------------------------------------
     # 底盘门 / 里程计 / 深度
@@ -57,7 +57,7 @@ def generate_launch_description():
     depth_topic_arg = DeclareLaunchArgument(
         'depth_topic', default_value='/camera/depth/image_rect_raw',
         description='深度图话题（RealSense D435i rectified；ZED 可覆盖为 /zed/zed_node/depth/depth_registered）')
-    min_depth_arg = DeclareLaunchArgument('min_depth', default_value='0.25', description='最小有效深度 (m)')
+    min_depth_arg = DeclareLaunchArgument('min_depth', default_value='0.15', description='最小有效深度 (m)')
     max_depth_arg = DeclareLaunchArgument('max_depth', default_value='10.0', description='最大有效深度 (m)')
     auto_unlock_bridge_arg = DeclareLaunchArgument(
         'auto_unlock_bridge', default_value='true',
@@ -71,7 +71,7 @@ def generate_launch_description():
     enable_adaptive_lookahead_arg = DeclareLaunchArgument(
         'enable_adaptive_lookahead', default_value='true', description='启用动态前瞻')
     adaptive_mode_arg = DeclareLaunchArgument(
-        'adaptive_mode', default_value='both', description='both | curvature_only | clearance_only | none')
+        'adaptive_mode', default_value='curvature_only', description='both | curvature_only | clearance_only | none')
     switch_mode_arg = DeclareLaunchArgument(
         'switch_mode', default_value='corner_dist', description='前瞻切换规则: curvature | corner_dist | hybrid')
     corner_switch_thresh_deg_arg = DeclareLaunchArgument(
@@ -92,6 +92,8 @@ def generate_launch_description():
         'stair_up_lookahead_dist', default_value='0.45', description='上楼梯前瞻距离 (m)')
     terminal_align_enter_dist_arg = DeclareLaunchArgument(
         'terminal_align_enter_dist', default_value='0.50', description='允许进入终点转向对齐的距离 (m)')
+    door_speed_boost_arg = DeclareLaunchArgument(
+        'door_speed_boost', default_value='0.0', description='窄门内保底前向速度 (m/s；默认 0.0 关闭)')
     backward_velocity_limit_arg = DeclareLaunchArgument(
         'backward_velocity_limit', default_value='0.1',
         description='策略输出后退速度限幅（正值幅值，m/s；默认 0.1 即 vx >= -0.1 m/s，0 关闭）')
@@ -131,6 +133,8 @@ def generate_launch_description():
                 ["float('", LaunchConfiguration('corner_switch_thresh_deg'), "')"]),
             'corner_switch_margin': PythonExpression(
                 ["float('", LaunchConfiguration('corner_switch_margin'), "')"]),
+            'door_speed_boost': PythonExpression(
+                ["float('", LaunchConfiguration('door_speed_boost'), "')"]),
             'segment_arrive_threshold': PythonExpression(
                 ["float('", LaunchConfiguration('segment_arrive_threshold'), "')"]),
             'blocked_timeout': PythonExpression(["float('", LaunchConfiguration('blocked_timeout'), "')"]),
@@ -180,6 +184,7 @@ def generate_launch_description():
         stair_lookahead_dist_arg,
         stair_up_lookahead_dist_arg,
         terminal_align_enter_dist_arg,
+        door_speed_boost_arg,
         backward_velocity_limit_arg,
         global_node,
     ])

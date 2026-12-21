@@ -330,6 +330,7 @@ class AdaptivePathSegmentTracker(PathSegmentTracker):
         slew_rate_increase=0.8,
         passage_latch_dist=1.2,
         clearance_threshold=1.05,
+        side_near_dist=0.9,
         adaptive_mode="both",
         switch_mode="curvature",
         corner_switch_thresh_deg=25.0,
@@ -346,6 +347,9 @@ class AdaptivePathSegmentTracker(PathSegmentTracker):
         self.slew_rate_increase = float(slew_rate_increase)  # m/s (gradual expansion)
         self.passage_latch_dist = float(passage_latch_dist)
         self.clearance_threshold = float(clearance_threshold)
+        # Each side must be closer than this (camera Z) to count as a door frame.
+        # 1.4 m fired on any corridor narrower than ~2.8 m and killed avoidance.
+        self.side_near_dist = float(side_near_dist)
         self.adaptive_mode = self._normalize_adaptive_mode(adaptive_mode)
         self.switch_mode = self._normalize_switch_mode(switch_mode)
         self.corner_switch_thresh_deg = float(corner_switch_thresh_deg)
@@ -599,8 +603,8 @@ class AdaptivePathSegmentTracker(PathSegmentTracker):
         right_valid = valid_mask[2 * w // 3 :]
         center_valid = valid_mask[w // 3 : 2 * w // 3]
 
-        left_near = np.any(left_valid) and (np.nanmin(col_depths[: w // 3]) < 1.4)
-        right_near = np.any(right_valid) and (np.nanmin(col_depths[2 * w // 3 :]) < 1.4)
+        left_near = np.any(left_valid) and (np.nanmin(col_depths[: w // 3]) < self.side_near_dist)
+        right_near = np.any(right_valid) and (np.nanmin(col_depths[2 * w // 3 :]) < self.side_near_dist)
 
         center_depth = np.nanmedian(col_depths[w // 3 : 2 * w // 3]) if np.any(center_valid) else 0.0
         left_depth = np.nanmin(col_depths[: w // 3]) if np.any(left_valid) else 99.0
@@ -609,11 +613,10 @@ class AdaptivePathSegmentTracker(PathSegmentTracker):
         is_narrow_door = False
         est_clearance = 2.5
 
+        # A single near side plus something ahead is an ordinary obstacle, not a door;
+        # shrinking lookahead there disables avoidance, so require both frames.
         if left_near and right_near and (center_depth > min(left_depth, right_depth) + 0.25 or center_depth == 0.0):
             est_clearance = 0.85
-            is_narrow_door = True
-        elif (left_near or right_near) and center_depth < 0.9 and center_depth > min_depth:
-            est_clearance = 1.0
             is_narrow_door = True
 
         if is_narrow_door or (est_clearance < self.clearance_threshold):
