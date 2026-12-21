@@ -559,20 +559,20 @@ if [ "$CAMERA_TYPE" = "realsense" ]; then
         echo -e "${GREEN}[✓] 已加载 RealSense 远距覆盖配置: ${RS_CONFIG_OVERRIDE}${NC}"
         ros2 launch realsense2_camera rs_launch.py \
             config_file:="$RS_CONFIG_OVERRIDE" \
-            depth_module.profile:=640x480x15 \
-            rgb_camera.profile:=640x480x15 \
+            depth_module.depth_profile:=640x480x15 \
+            rgb_camera.color_profile:=640x480x15 \
             align_depth.enable:=false \
             pointcloud.enable:=false \
             clip_distance:=-1.0 \
-            filters:=spatial,temporal,hole_filling > /tmp/realsense_camera.log 2>&1 &
+            spatial_filter.enable:=true temporal_filter.enable:=true hole_filling_filter.enable:=true > /tmp/realsense_camera.log 2>&1 &
     else
         ros2 launch realsense2_camera rs_launch.py \
-            depth_module.profile:=640x480x15 \
-            rgb_camera.profile:=640x480x15 \
+            depth_module.depth_profile:=640x480x15 \
+            rgb_camera.color_profile:=640x480x15 \
             align_depth.enable:=false \
             pointcloud.enable:=false \
             clip_distance:=-1.0 \
-            filters:=spatial,temporal,hole_filling > /tmp/realsense_camera.log 2>&1 &
+            spatial_filter.enable:=true temporal_filter.enable:=true hole_filling_filter.enable:=true > /tmp/realsense_camera.log 2>&1 &
     fi
     CAM_PID=$!
     PIDS+=($CAM_PID)

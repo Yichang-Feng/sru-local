@@ -7,35 +7,37 @@
 # 2. 激光发射器全功率：emitter_enabled: 1, laser_power: 360.0 (最高功率打满室内红外散斑)
 # 3. 视觉预设高密度：visual_preset: 4 (High Density: 降低视差门限，填补远距离弱纹理空洞)
 # 4. 后处理滤波全开：结合 Spatial/Temporal/Hole Filling 彻底解决走廊黑色虚空误判悬崖问题
+#
+# 注意：realsense2_camera >= 4.59 的参数文件改为扁平键（不再使用 /** 嵌套结构），
+# 旧版 depth_module.profile / rgb_camera.profile / filters 启动参数也已废弃。
 # ==============================================================================
 
-/**:
-    ros__parameters:
-        depth_module:
-            emitter_enabled: 1
-            laser_power: 360.0
-            visual_preset: 4           # 4: High Density (高密度模式，极大减少空洞)
-            enable_auto_exposure: true
-            hdr_enabled: false
+depth_module.depth_profile: "640x480x15"
+rgb_camera.color_profile: "640x480x15"
 
-        # 空间平滑滤波 (平滑表面高频视差噪点)
-        spatial_filter:
-            enable: true
-            filter_magnitude: 2
-            filter_smooth_alpha: 0.5
-            filter_smooth_delta: 20
-            holes_fill: 2
+depth_module.emitter_enabled: 1
+depth_module.laser_power: 360.0
+depth_module.visual_preset: 4           # 4: High Density (高密度模式，极大减少空洞)
+depth_module.enable_auto_exposure: true
+depth_module.hdr_enabled: false
 
-        # 时间累积滤波 (跨帧融合静止走廊墙面与地面视差，大幅增强远景信噪比)
-        temporal_filter:
-            enable: true
-            filter_smooth_alpha: 0.4
-            filter_smooth_delta: 20
-            holes_fill: 3
+# 空间平滑滤波 (平滑表面高频视差噪点)
+spatial_filter.enable: true
+spatial_filter.filter_magnitude: 2
+spatial_filter.filter_smooth_alpha: 0.5
+spatial_filter.filter_smooth_delta: 20
+spatial_filter.holes_fill: 2
 
-        # 空洞填平滤波 (将走廊无反射或微弱视差空洞平滑填补，避免策略判定为虚空断崖)
-        hole_filling_filter:
-            enable: true
-            holes_fill: 2              # 2: nearest
+# 时间累积滤波 (跨帧融合静止走廊墙面与地面视差，大幅增强远景信噪比)
+temporal_filter.enable: true
+temporal_filter.filter_smooth_alpha: 0.4
+temporal_filter.filter_smooth_delta: 20
+temporal_filter.holes_fill: 3
 
-        clip_distance: -1.0            # -1.0 表示禁用软件距离硬截断
+# 空洞填平滤波 (将走廊无反射或微弱视差空洞平滑填补，避免策略判定为虚空断崖)
+hole_filling_filter.enable: true
+hole_filling_filter.holes_fill: 2       # 2: nearest
+
+clip_distance: -1.0                     # -1.0 表示禁用软件距离硬截断
+align_depth.enable: false
+pointcloud.enable: false
