@@ -274,11 +274,13 @@ ros2 topic pub /goal_pose geometry_msgs/msg/PoseStamped \
 
 ### 3.3 全局路径启动
 
-`sru_global.launch.py` 只启动 `rl_nav_controller_stairs`，不启动全局规划器、任务管理器、底盘桥、定位或相机：
+`sru_global.launch.py` 默认同时启动 SRU 控制器 `rl_nav_controller_stairs`、RealSense 深度相机节点（`realsense2_camera_node`，640×480@15 + 滤波配置）以及 `base_link -> camera_link` 静态 TF；不启动全局规划器、任务管理器、底盘桥或定位。相机/TF 可用 `enable_camera:=false`、`enable_camera_tf:=false` 关闭，相机参数文件可用 `camera_config:=<yaml>` 覆盖：
 
 ```bash
 source sru_ws/setup_sru.bash
 ros2 launch rl_nav_controller sru_global.launch.py
+# 相机和 TF 已由本 launch 启动；如已单独启动相机可关闭
+ros2 launch rl_nav_controller sru_global.launch.py enable_camera:=false
 ```
 
 对应包装脚本为：

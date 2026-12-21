@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """sru_global.launch.py —— SRU 控制器“全局路径结合”模式。
 
-只启动 SRU 控制器节点本身（rl_nav_controller_stairs），不启动全局规划器、
-底盘桥、定位或相机：那些组件由团队元仓库的其他模块提供。
+默认同时启动：SRU 控制器（rl_nav_controller_stairs）、RealSense 深度相机节点
+（/camera/camera/depth/image_rect_raw，640x480@15 + 滤波）以及相机静态 TF
+（base_link -> camera_link）。全局规划器、底盘桥、定位由团队元仓库的其他模块提供。
+相机和 TF 可分别用 enable_camera:=false / enable_camera_tf:=false 关闭。
 
 输入：/global_path (nav_msgs/Path) 与 /mission/control (std_msgs/String)
 输出：/cmd_vel 与 /local_planner/status
@@ -13,10 +15,58 @@
     ros2 launch rl_nav_controller sru_global.launch.py path_topic:=/global_path report_failure:=false
 """
 
+import os
+
+import yaml
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+
+
+def _default_camera_config_path():
+    try:
+        share = get_package_share_directory('rl_nav_controller')
+    except Exception:
+        share = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+    return os.path.join(share, 'config', 'realsense_nav_override.yaml')
+
+
+CAMERA_DEFAULT_PARAMS = {
+    'depth_module.depth_profile': '640x480x15',
+    'rgb_camera.color_profile': '640x480x15',
+    'align_depth.enable': False,
+    'pointcloud.enable': False,
+    'clip_distance': -1.0,
+    'spatial_filter.enable': True,
+    'temporal_filter.enable': True,
+    'hole_filling_filter.enable': True,
+}
+
+
+def _camera_node(context):
+    enabled = str(LaunchConfiguration('enable_camera').perform(context)).strip().lower()
+    if enabled not in ('true', '1', 'yes', 'on'):
+        return []
+    cfg_path = os.path.expanduser(LaunchConfiguration('camera_config').perform(context))
+    params = dict(CAMERA_DEFAULT_PARAMS)
+    try:
+        with open(cfg_path, 'r', encoding='utf-8') as f:
+            loaded = yaml.safe_load(f) or {}
+        if isinstance(loaded, dict):
+            params.update(loaded)
+    except Exception as exc:
+        print(f'[sru_global.launch] failed to load camera config {cfg_path!r}: {exc}; using defaults')
+    return [Node(
+        package='realsense2_camera',
+        executable='realsense2_camera_node',
+        name='camera',
+        namespace='camera',
+        output='screen',
+        parameters=[params],
+    )]
 
 
 def generate_launch_description():
@@ -57,6 +107,15 @@ def generate_launch_description():
     depth_topic_arg = DeclareLaunchArgument(
         'depth_topic', default_value='/camera/camera/depth/image_rect_raw',
         description='深度图话题（RealSense D435i rectified；ZED 可覆盖为 /zed/zed_node/depth/depth_registered）')
+    enable_camera_arg = DeclareLaunchArgument(
+        'enable_camera', default_value='true',
+        description='同时启动 RealSense 深度相机节点（默认 true；已单独启动相机时设 false）')
+    camera_config_arg = DeclareLaunchArgument(
+        'camera_config', default_value=_default_camera_config_path(),
+        description='RealSense 相机参数文件（扁平键 yaml，适配 realsense2_camera >= 4.59）')
+    enable_camera_tf_arg = DeclareLaunchArgument(
+        'enable_camera_tf', default_value='true',
+        description='同时发布 base_link -> camera_link 静态 TF（默认 true）')
     min_depth_arg = DeclareLaunchArgument('min_depth', default_value='0.15', description='最小有效深度 (m)')
     max_depth_arg = DeclareLaunchArgument('max_depth', default_value='10.0', description='最大有效深度 (m)')
     auto_unlock_bridge_arg = DeclareLaunchArgument(
@@ -157,6 +216,15 @@ def generate_launch_description():
         ],
     )
 
+    camera_tf_node = Node(
+        package='tf2_ros',
+        executable='static_transform_publisher',
+        name='sru_camera_link_tf',
+        output='screen',
+        arguments=['0.34', '0.0', '0.25', '0.0', '0.0', '0.0', 'base_link', 'camera_link'],
+        condition=IfCondition(LaunchConfiguration('enable_camera_tf')),
+    )
+
     return LaunchDescription([
         path_topic_arg,
         stop_topic_arg,
@@ -168,6 +236,9 @@ def generate_launch_description():
         motion_enable_topic_arg,
         odom_topic_arg,
         depth_topic_arg,
+        enable_camera_arg,
+        camera_config_arg,
+        enable_camera_tf_arg,
         min_depth_arg,
         max_depth_arg,
         auto_unlock_bridge_arg,
@@ -187,4 +258,6 @@ def generate_launch_description():
         door_speed_boost_arg,
         backward_velocity_limit_arg,
         global_node,
+        OpaqueFunction(function=_camera_node),
+        camera_tf_node,
     ])
