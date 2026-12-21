@@ -5,5 +5,5 @@ build/
 install/
 log/
 
-# SRU 单点诊断记录（数据，不入库）
+# 本地调试数据（不入库）
 /sru_diagnostics/
