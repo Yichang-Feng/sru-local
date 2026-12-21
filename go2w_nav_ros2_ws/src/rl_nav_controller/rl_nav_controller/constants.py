@@ -11,7 +11,26 @@ JOYSTICK_TIMEOUT = 15.0  # seconds
 # Depth camera parameters
 DEFAULT_DEPTH_TOPIC = '/camera/depth/image_rect_raw'
 REALSENSE_DEPTH_TOPIC = '/camera/depth/image_rect_raw'
+REALSENSE_DEPTH_TOPIC_NESTED = '/camera/camera/depth/image_rect_raw'
 REALSENSE_DEPTH_TOPIC_ALIGNED = '/camera/camera/aligned_depth_to_color/image_raw'
+
+# RealSense 深度话题存在两种命名空间（单/双 camera）。节点默认同时订阅两者：
+# 配置的主话题优先，主话题超过 DEPTH_FALLBACK_SWITCH_WINDOW 秒无数据时使用备用话题。
+_DEPTH_TOPIC_FALLBACKS = {
+    REALSENSE_DEPTH_TOPIC: (REALSENSE_DEPTH_TOPIC_NESTED,),
+    REALSENSE_DEPTH_TOPIC_NESTED: (REALSENSE_DEPTH_TOPIC,),
+}
+DEPTH_FALLBACK_SWITCH_WINDOW = 1.0  # seconds
+
+
+def depth_topic_candidates(primary_topic):
+    """Return [primary] plus known fallback topics for the same camera."""
+    primary = str(primary_topic or DEFAULT_DEPTH_TOPIC).strip()
+    topics = [primary]
+    for alt in _DEPTH_TOPIC_FALLBACKS.get(primary, ()):
+        if alt not in topics:
+            topics.append(alt)
+    return topics
 
 # Model parameters
 POLICY_SCALE = [1.5, 1.0, 1.0]  # [linear_x, linear_y, angular_z]

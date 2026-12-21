@@ -20,6 +20,17 @@
 
 _SRU_SETUP_SOURCE="${BASH_SOURCE[0]}"
 
+# ROS 2 / colcon 的 setup.bash 引用未定义变量（AMENT_TRACE_SETUP_FILES 等），
+# 在 set -u 下会直接报 unbound variable；source 期间临时关闭 nounset。
+_sru_source() {
+    local had_u=0 rc=0
+    case $- in *u*) had_u=1; set +u ;; esac
+    # shellcheck disable=SC1090
+    source "$1" || rc=$?
+    if [ "$had_u" -eq 1 ]; then set -u; fi
+    return "$rc"
+}
+
 _sru_setup_main() {
     local script_dir repo_root candidate meta_ws build_ws install_setup launch_file
     local prefix dep_dir ros_setup sru_python
@@ -58,11 +69,9 @@ _sru_setup_main() {
         echo "SRU setup: 找不到 ROS 2 环境（默认 /opt/ros/humble/setup.bash 不存在；可用 ROS_SETUP 指定，例如 ROS_SETUP=/opt/ros/foxy/setup.bash）" >&2
         return 1
     fi
-    # shellcheck source=/dev/null
-    source "$ros_setup"
+    _sru_source "$ros_setup"
     if [ -n "${UNITREE_SETUP:-}" ] && [ -f "$UNITREE_SETUP" ]; then
-        # shellcheck source=/dev/null
-        source "$UNITREE_SETUP"
+        _sru_source "$UNITREE_SETUP"
     fi
 
     # onnxruntime 等 Python 依赖的隔离目录（可选），仅对 SRU 进程生效
@@ -102,15 +111,13 @@ _sru_setup_main() {
 
     # 先加载其余工作空间，再加载 SRU 所在工作空间，保证 rl_nav_controller 不被旧版本覆盖
     if [ -n "$meta_ws" ] && [ "$meta_ws" != "$build_ws" ] && [ -f "$meta_ws/install/setup.bash" ]; then
-        # shellcheck source=/dev/null
-        source "$meta_ws/install/setup.bash"
+        _sru_source "$meta_ws/install/setup.bash"
     fi
     if [ ! -f "$install_setup" ]; then
         echo "SRU setup: 编译后仍找不到 $install_setup" >&2
         return 1
     fi
-    # shellcheck source=/dev/null
-    source "$install_setup"
+    _sru_source "$install_setup"
 
     prefix="$(ros2 pkg prefix rl_nav_controller 2>/dev/null)" || prefix=""
     if [ -z "$prefix" ] || [ ! -f "$prefix/share/rl_nav_controller/launch/sru_local.launch.py" ]; then
@@ -124,6 +131,7 @@ _sru_setup_main() {
 _sru_setup_main "$@"
 _SRU_SETUP_RC=$?
 unset -f _sru_setup_main
+unset -f _sru_source
 unset _SRU_SETUP_SOURCE
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     exit "$_SRU_SETUP_RC"

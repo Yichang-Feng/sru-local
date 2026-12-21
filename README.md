@@ -4,6 +4,86 @@
 >
 > 文档范围：Go2W 全栈导航系统。当前仓库直接提供 SRU 局部规划器、启动脚本和 ONNX 模型；全局规划器、任务管理、SCAN-Planner、Super-LIO 定位和底盘桥接由团队元仓库 `agile_nav_ws` 中的其他包提供。硬件参数与控制阈值均以仓库配置和启动脚本为依据，未经实机验收的内容明确标为 `[待确认: ...]`。
 
+## 部署与编译
+
+### 仓库与分支
+
+- `main`：完整开发分支，包含单点/VLN 模式、调试工具（`sru_ws/tools`）和本文完整说明。
+- `deploy`：交付 / WebUI 部署分支，只保留全局路径模式运行所需的 `rl_nav_controller` 包、ONNX 模型、配置与启动脚本；本文说明与 `main` 同步。
+
+### 依赖
+
+- Ubuntu 22.04 / Jetson Orin，ROS 2 Humble；
+- Python：`numpy`、`scipy`、`opencv`（Python 3.10）；
+- `onnxruntime`（Jetson 使用 GPU 版；可用 `SRU_PYTHON_DEPS` 指向隔离安装目录）；
+- RealSense 驱动 `ros-humble-realsense2-camera`（升级到 >= 4.59 以支持固件 5.17，配置格式见 2.2）。
+
+### 拉取与编译
+
+WebUI / 元仓库方式：在 `agile_nav.repos` 中加入
+
+```yaml
+  src/sru-local:
+    type: git
+    url: git@github.com:agile-nav/sru-local.git
+    version: deploy
+```
+
+拉取后在元工作空间编译：
+
+```bash
+cd ~/agile_nav_ws
+colcon build --packages-select rl_nav_controller --symlink-install
+source install/setup.bash
+```
+
+独立 clone 方式：
+
+```bash
+git clone -b deploy git@github.com:agile-nav/sru-local.git ~/sru-local
+cd ~/sru-local
+SRU_BUILD_WS=$HOME/sru-local ./sru_ws/start_global_sru.sh --dry-run
+# 直接启动（安装产物缺失时会自动执行 colcon build --packages-select rl_nav_controller）
+SRU_BUILD_WS=$HOME/sru-local ./sru_ws/start_global_sru.sh
+```
+
+### 一键启动
+
+```bash
+./sru_ws/start_global_sru.sh
+```
+
+脚本会 source `sru_ws/setup_sru.bash`；若目标工作空间中还没有 `rl_nav_controller` 的安装产物，
+会自动执行 `colcon build --packages-select rl_nav_controller --symlink-install`。
+强制重编：`SRU_BUILD=1 ./sru_ws/start_global_sru.sh`；指定工作空间：`SRU_BUILD_WS=<ws>`。
+常用覆盖参数：`depth_topic:=...`、`report_failure:=true`、`backward_velocity_limit:=0.1`。
+
+### 默认参数（按默认编译部署即为当前实测最佳组合）
+
+| 参数 | 默认值 |
+|---|---|
+| `adaptive_mode` | `curvature_only` |
+| `lookahead_min` / `lookahead_max` | 0.4 m / 2.0 m |
+| `switch_mode` | `corner_dist` |
+| `corner_switch_thresh_deg` / `corner_switch_margin` | 25.0° / 0.25 m |
+| `slew_rate_increase` / `slew_rate_decrease` | 0.8 / 2.5 m/s |
+| `adaptive_window_dist` | 1.6 m |
+| `turn_angle_low_deg` / `turn_angle_high_deg` | 20.0° / 50.0° |
+| `stair_lookahead_dist` / `stair_up_lookahead_dist` | 0.40 m / 0.45 m |
+| `lookahead_distance`（固定模式） | 2.0 m |
+| `segment_arrive_threshold` | 0.45 m |
+| `terminal_align_enter_dist` / `terminal_align_abort_dist` / `terminal_align_lever_arm` | 0.50 / 0.60 / 0.55 m |
+| `terminal_heading_tol` | 0.26 rad |
+| `min_depth` / `max_depth` | 0.15 m / 10.0 m |
+| `door_speed_boost` | 0.0 |
+| `report_failure` | `true` |
+| `backward_velocity_limit` | 0.1 m/s |
+| `depth_topic` | `/camera/camera/depth/image_rect_raw`（自动兼容 `/camera/depth/image_rect_raw`） |
+
+深度话题兼容：`rl_nav_controller`（单点）、`rl_nav_controller_adaptive`、`rl_nav_controller_stairs`（全局）
+会同时订阅配置的主话题和另一种 RealSense 命名空间话题（`/camera/camera/depth/image_rect_raw` 与
+`/camera/depth/image_rect_raw`）；主话题有数据时优先使用，主话题超过 1 s 无数据时自动切到备用话题。
+
 ## 1. 系统概述与运行模式
 
 ### 1.1 系统组成与实现边界
@@ -103,9 +183,9 @@ SRU 默认使用 RealSense D435i：
 
 | 项目 | 配置 |
 |---|---|
-| 深度话题 | `/camera/depth/image_rect_raw` |
+| 深度话题 | `/camera/camera/depth/image_rect_raw`（自动兼容 `/camera/depth/image_rect_raw`） |
 | 分辨率与帧率 | 640×480 @ 15 Hz |
-| 有效深度 | 0.25～10.0 m |
+| 有效深度 | 0.15～10.0 m（`min_depth=0.15`，按实测最佳参数） |
 | 相机外参 | `base_link -> camera_link`: 向下俯视约 20° |
 | 当前预处理 | 启用空间、时间、空洞填充滤波；关闭深度对齐与点云发布 |
 
@@ -220,7 +300,7 @@ ros2 launch rl_nav_controller sru_global.launch.py
 - `/global_path`：`nav_msgs/msg/Path`，全局路径。
 - `/mission/control`：`std_msgs/msg/String`，`pause` 或 `resume`。
 - `/lio/robo/odom`：世界系机器人里程计。
-- `/camera/depth/image_rect_raw`：深度图。
+- `/camera/camera/depth/image_rect_raw`：深度图（默认；节点同时兼容 `/camera/depth/image_rect_raw`，自动切换）。
 
 该模式输出：
 
@@ -274,7 +354,7 @@ Task Manager 必须等待至少两条连续的定位 `succeed`，并在任务执
 | `/localization/status` | `std_msgs/msg/String` | MapLoc → Task Manager | reliable, transient-local, KeepLast(1)；变化即发，成功约 1 Hz | JSON：`ready/succeed/error/initialized_failed/failed` |
 | `/loc/status` | `super_lio/msg/LocStatus` | MapLoc → 调试/诊断 | 结构化状态 | 包含有效位、匹配质量、修正量等 |
 | `/loc/map` | `sensor_msgs/msg/PointCloud2` | MapLoc → RViz/诊断 | transient-local | 先验地图 |
-| `/camera/depth/image_rect_raw` | `sensor_msgs/msg/Image` | RealSense → SRU | 640×480 @ 15 Hz；默认可靠订阅 depth 10 | SRU 主感知输入 |
+| `/camera/camera/depth/image_rect_raw`（兼容 `/camera/depth/image_rect_raw`） | `sensor_msgs/msg/Image` | RealSense → SRU | 640×480 @ 15 Hz；默认可靠订阅 depth 10 | SRU 主感知输入，双话题自动兼容 |
 | `/zed/zed_node/depth/depth_registered` | `sensor_msgs/msg/Image` | ZED → SRU | 15 Hz | 备用深度输入 |
 
 #### 4.1.3 局部执行与底盘

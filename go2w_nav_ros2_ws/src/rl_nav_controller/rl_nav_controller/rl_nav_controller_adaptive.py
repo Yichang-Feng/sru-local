@@ -602,9 +602,7 @@ class NavigationPolicyNode(Node):
             )
         else:
             self.loc_odom_subscriber = None
-        self.depth_subscriber = self.create_subscription(
-            Image, self.depth_topic, self.depth_callback, 10
-        )
+        self._setup_depth_subscriptions()
         self.joy_subscriber = self.create_subscription(
             Joy, '/rsl_joy', self.joy_callback, 10
         )
@@ -1593,12 +1591,55 @@ class NavigationPolicyNode(Node):
                     '\033[0m'
                 )
 
-    def depth_callback(self, depth_msg: Image):
+    def _setup_depth_subscriptions(self):
+        """Subscribe target depth topic plus known fallback (single/double camera namespace)."""
+        for attr in ('depth_subscriber', 'depth_fallback_subscriber'):
+            sub = getattr(self, attr, None)
+            if sub is not None:
+                self.destroy_subscription(sub)
+                setattr(self, attr, None)
+        self._depth_topic_last_rx = {}
+        self._active_depth_topic = None
+        topics = constants.depth_topic_candidates(self.depth_topic)
+        self.depth_topic_candidates = topics
+        self.depth_subscriber = self.create_subscription(
+            Image, topics[0],
+            (lambda msg, topic=topics[0]: self.depth_callback(msg, source_topic=topic)),
+            10,
+        )
+        if len(topics) > 1:
+            self.depth_fallback_subscriber = self.create_subscription(
+                Image, topics[1],
+                (lambda msg, topic=topics[1]: self.depth_callback(msg, source_topic=topic)),
+                10,
+            )
+        if len(topics) > 1:
+            log = self.get_logger()
+            log.info(f'[Depth] subscribing primary={topics[0]} fallback={topics[1]}')
+
+    def depth_callback(self, depth_msg: Image, source_topic=None):
         """Process depth image and trigger policy execution.
 
         Args:
             depth_msg: Depth image from the camera
+            source_topic: Topic the image arrived on (primary or fallback)
         """
+        source = source_topic or self.depth_topic
+        now = time.time()
+        last_rx = getattr(self, '_depth_topic_last_rx', None)
+        if last_rx is None:
+            last_rx = {}
+            self._depth_topic_last_rx = last_rx
+        last_rx[source] = now
+        if source != self.depth_topic:
+            primary_last = last_rx.get(self.depth_topic, 0.0)
+            if (now - primary_last) < constants.DEPTH_FALLBACK_SWITCH_WINDOW:
+                # Primary topic is alive; ignore duplicate frames from the fallback topic.
+                return
+        if getattr(self, '_active_depth_topic', None) != source:
+            self._active_depth_topic = source
+            self.get_logger().info(f'[Depth] active depth topic: {source}')
+
         # Update timestamp of last received depth frame
         self.last_depth_time = time.time()
 

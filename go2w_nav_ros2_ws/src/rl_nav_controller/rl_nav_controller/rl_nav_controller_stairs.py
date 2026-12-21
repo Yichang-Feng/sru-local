@@ -918,9 +918,11 @@ def main(args=None):
     # Configure depth camera overrides
     if known_args.depth_topic:
         node.depth_topic = known_args.depth_topic
-        if hasattr(node, 'depth_subscriber') and node.depth_subscriber is not None:
+        if hasattr(node, '_setup_depth_subscriptions'):
+            node._setup_depth_subscriptions()
+        elif hasattr(node, 'depth_subscriber') and node.depth_subscriber is not None:
             node.destroy_subscription(node.depth_subscriber)
-        node.depth_subscriber = node.create_subscription(Image, node.depth_topic, node.depth_callback, 10)
+            node.depth_subscriber = node.create_subscription(Image, node.depth_topic, node.depth_callback, 10)
     if known_args.min_depth is not None:
         node.min_depth = known_args.min_depth
     if known_args.max_depth is not None:
