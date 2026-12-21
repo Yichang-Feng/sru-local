@@ -20,42 +20,31 @@
 
 ### 拉取与编译
 
-WebUI / 元仓库方式：在 `agile_nav.repos` 中加入
-
-```yaml
-  src/sru-local:
-    type: git
-    url: git@github.com:agile-nav/sru-local.git
-    version: deploy
-```
-
-拉取后在元工作空间编译：
-
-```bash
-cd ~/agile_nav_ws
-colcon build --packages-select rl_nav_controller --symlink-install
-source install/setup.bash
-```
-
-独立 clone 方式：
+直接克隆本仓库即可（不依赖其他仓库的清单工具）：
 
 ```bash
 git clone -b deploy git@github.com:agile-nav/sru-local.git ~/sru-local
 cd ~/sru-local
-SRU_BUILD_WS=$HOME/sru-local ./sru_ws/start_global_sru.sh --dry-run
-# 直接启动（安装产物缺失时会自动执行 colcon build --packages-select rl_nav_controller）
-SRU_BUILD_WS=$HOME/sru-local ./sru_ws/start_global_sru.sh
+
+# 编译 rl_nav_controller（包源码在 go2w_nav_ros2_ws/src/rl_nav_controller）
+colcon build --base-paths go2w_nav_ros2_ws/src \
+  --packages-select rl_nav_controller --symlink-install
 ```
+
+也可以跳过手动编译：直接运行下面的启动脚本，首次运行且 `install/` 中找不到
+`rl_nav_controller` 时，`setup_sru.bash` 会自动执行同样的 `colcon build`。
 
 ### 一键启动
 
 ```bash
-./sru_ws/start_global_sru.sh
+cd ~/sru-local
+SRU_BUILD_WS=$HOME/sru-local ./sru_ws/start_global_sru.sh
 ```
 
-脚本会 source `sru_ws/setup_sru.bash`；若目标工作空间中还没有 `rl_nav_controller` 的安装产物，
-会自动执行 `colcon build --packages-select rl_nav_controller --symlink-install`。
-强制重编：`SRU_BUILD=1 ./sru_ws/start_global_sru.sh`；指定工作空间：`SRU_BUILD_WS=<ws>`。
+脚本会 source `sru_ws/setup_sru.bash` 并加载 `SRU_BUILD_WS` 下的 `install/setup.bash`；
+如果该工作空间里还没有 `rl_nav_controller` 的安装产物，会自动执行
+`colcon build --packages-select rl_nav_controller --symlink-install`。
+强制重编：`SRU_BUILD=1 SRU_BUILD_WS=$HOME/sru-local ./sru_ws/start_global_sru.sh`。
 常用覆盖参数：`depth_topic:=...`、`report_failure:=true`、`backward_velocity_limit:=0.1`。
 
 ### 默认参数（按默认编译部署即为当前实测最佳组合）
@@ -267,7 +256,7 @@ ros2 launch rl_nav_controller sru_local.launch.py
 - 新的相对目标会覆盖上一目标，并按收到该消息时的机器人位姿重新锁定世界目标。
 - 单点模式的 S 形/蛇形归因与数据记录：`./sru_ws/start_local_sru.sh --record --debug-trace` 会同时记录两路里程计、IMU、原始目标、策略每步输入输出与深度图；离线用 `python3 sru_ws/tools/analyze_sru_run.py <会话目录>` 分析。参数 `odom_twist_frame`（`world|base`）用于兼容不同 Super-LIO 版本；2026-12-10 在本机实测 `/lio/robo/odom` twist 为 world 系，默认 `world` 正确（`base` 为错误条件）；详见 `sru_ws/tools/README.md`。
 - 策略输出整形参数（在线可调；**单点默认采用 B6**）：`lateral_velocity_scale`（默认 0.2，乘在策略 `vy` 上）、`lateral_velocity_limit`（默认 0 关闭，低通/软启动后对 `|vy|` 限幅 m/s）、`angular_velocity_scale`（默认 0.3，低通前等比缩放策略 `wz`）、`angular_velocity_limit`（默认 0 关闭，对 `|wz|` 限幅 rad/s）、`backward_velocity_limit`（默认 0.1，正值幅值 m/s，低通/软启动后将后退速度钳制为 `vx ≥ -0.1 m/s`，前向不限；0 关闭。深度相机看不到身后/身侧，后退是盲动，限速用于减轻狭窄空间盲退碰墙）。2026-12-14 实机 3 m 正前方 A/B（B6 相对历史默认 0.6/1.0）：横向 RMS 0.185→0.108 m（−42%）、机器人航向摆幅 38.8→22.8°（−41%）、实际 `wz` RMS 27.1→13.1°/s（−52%）、峰值 53.3→24.8°/s（−53%）、偏航角加速度 140→75°/s²（−46%），到达时间 3.50→3.79 s（+0.3 s）；绕障仍可完成但转向变慢。复现历史行为请显式传 `--lateral-velocity-scale 0.6 --angular-velocity-scale 1.0`。各轮 A/B 记录与 B3 备选见 `sru_ws/tools/TEST_PLAN_S_WAVE.md`。
-- 手柄 B / `/motion_enabled=false` 是**底盘急停**：立即刹停，但导航状态保持 `running`（任务未中止）、路径/目标保留，且急停期间永不判 `failed`；只有 `/mission/control=pause` 才进入 `stopped`。手柄 A 清除急停并重新开始 4.0 s 停滞计时，此后 4.0s 无位移才进入 `failed`；`/mission/control=resume` 恢复 `stopped`。
+- 手柄 B / `/motion_enabled=false` 是**底盘急停**：立即刹停，但导航状态保持 `running`（任务未中止）、路径/目标保留，且急停期间永不判 `failed`；只有 `/mission/control=pause` 才进入 `stopped`。手柄 A 清除急停并重新开始 4.0 s 停滞计时，此后 4.0s 无位移才上报一次 `failed`（单发，`msgs` 带失败原因），随后自动回落 `idle` 并清空当前任务；`/mission/control=resume` 恢复 `stopped`。
 
 单点目标示例：
 
@@ -321,7 +310,7 @@ ros2 launch rl_nav_controller sru_global.launch.py
 - 两种模式都支持 `backward_velocity_limit`（正值幅值 m/s，默认 0.1，即后退速度钳制在 `-0.1 m/s`，前向不限，0 关闭）：单点由 `sru_local.launch.py` / `start_local_sru.sh --backward-velocity-limit` 传入，全局由 `sru_global.launch.py` / `start_global_sru.sh backward_velocity_limit:=...` 传入，节点内默认值一致。深度相机看不到身后与身侧，后退是盲动，限速用于减轻狭窄空间盲退碰墙。
 - 两种模式均通过 `/local_planner/status` 发布 `idle/running/stopped/goal_reached/error/failed`。
 - 两种模式均支持 `/motion_enabled`、手柄 A/B 和 `/mission/control` 控制。
-- 相机断流超过 2.0 s 时主动刹停并进入 `error`。
+- 相机断流超过 2.0 s 时主动刹停并进入 `error`；`error` 为锁存终态，需重启节点才能清除（与 SCAN-Planner 一致，相机恢复不会自动退回 `running`）。
 - 收到新路径或新单点目标都会清空旧的路径跟踪状态，并重新初始化目标。
 - `auto_unlock_bridge=true` 时，收到第一条里程计后只置 `/startNavi=true`；`/motion_enabled` 不自动打开，需手柄 START/A 放行。退出时二者恢复 `false`。
 
@@ -395,12 +384,12 @@ Task Manager 当前接受以下最小 JSON schema：
 |---|---|
 | `idle` | 更新诊断，不判定到达 |
 | `running` | 确认局部执行开始；不解除人工暂停或待确认取消 |
-| `goal_reached` | 完成当前目标，进入 dwell 或任务完成流程 |
-| `stopped` | 确认 pause/stop；或作为外部暂停 |
-| `failed` | 可恢复软故障：请求 `pause`，保留当前目标直到收到 `stopped` |
-| `error` | 硬故障：锁存 Task Manager 错误，需要修复后重启 |
+| `goal_reached` | 完成当前目标，进入 dwell 或任务完成流程（SRU 随后立即回落 `idle`） |
+| `stopped` | 确认 pause/stop；或作为外部暂停（仅存在活动任务时 `/mission/control=pause` 才报 `stopped`，无任务时保持 `idle`） |
+| `failed` | 软故障单发事件：SRU 发一帧带失败原因 `msgs` 的 `failed` 后自动回落 `idle` 并清空当前任务（与 SCAN-Planner 一致，Task Manager 据此收尾） |
+| `error` | 锁存终态：相机断流等硬故障触发，需重启节点才能清除，不会自动恢复 |
 
-> **手柄 B 急停不产生 `stopped`**：B / `/motion_enabled=false` 期间 SRU 持续上报 `running`（任务仍在进行），Task Manager 不会收到暂停确认；停止任务请发送 `/mission/control=pause`。B 期间停滞窗口持续清零且 `failed` 转移被拒绝，按 A 后重新计时，4.0s 无位移才报 `failed`。
+> **手柄 B 急停不产生 `stopped`**：B / `/motion_enabled=false` 期间 SRU 持续上报 `running`（任务仍在进行），Task Manager 不会收到暂停确认；停止任务请发送 `/mission/control=pause`。B 期间停滞窗口持续清零且 `failed` 转移被拒绝，按 A 后重新计时，4.0s 无位移才报一次 `failed` 并回落 `idle`。
 
 ### 4.3 坐标系与路径约定
 
