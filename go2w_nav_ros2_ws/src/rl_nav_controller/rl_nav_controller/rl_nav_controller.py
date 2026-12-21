@@ -679,9 +679,7 @@ class NavigationPolicyNode(Node):
             )
         else:
             self.loc_odom_subscriber = None
-        self.depth_subscriber = self.create_subscription(
-            Image, self.depth_topic, self.depth_callback, 10
-        )
+        self._setup_depth_subscriptions()
         self.joy_subscriber = self.create_subscription(
             Joy, '/rsl_joy', self.joy_callback, 10
         )
@@ -772,6 +770,7 @@ class NavigationPolicyNode(Node):
         self.goal_is_relative = False   # True while following base-frame (VLN) goals
         self.last_goal_rx_time = None   # wall-clock time of the latest base-frame goal
         self.user_pause_latched = False  # True after B / motion-disable / mission pause
+        self.mission_pause_latched = False  # True only after /mission/control pause (SCAN-aligned stopped semantics)
         # /motion_enabled gate state. The node does not open this gate at
         # startup, so assume closed until an explicit enable arrives. While the
         # gate is closed the robot physically cannot move, so a "no progress"
@@ -1068,6 +1067,7 @@ class NavigationPolicyNode(Node):
                 '(only a fresh A press resumes).\033[0m'
             )
             return
+        self.mission_pause_latched = False
         if self.state == NavState.STOPPED:
             # STOPPED is only reached through an explicit /mission/control
             # pause now; A resumes it exactly as before.
@@ -1113,6 +1113,15 @@ class NavigationPolicyNode(Node):
 
     def set_state(self, new_state: NavState, reason: str = "", error_msg: str = ""):
         """Transition navigation state and trigger immediate event-driven status dispatch."""
+        # ERROR is a latched terminal state (matches SCAN-Planner): the only way
+        # out is restarting the node. Never let pause/resume/goal clear it.
+        if self.state == NavState.ERROR and new_state != NavState.ERROR:
+            self.get_logger().error(
+                '\033[91m[NavState] Refused transition error -> ' + new_state.value +
+                (f' ({reason})' if reason else '') +
+                '. ERROR is latched; restart the navigation node to clear it.\033[0m'
+            )
+            return
         # STOPPED is a pause latch: per the state diagram its only exit is an
         # explicit resume (A / "resume") back to RUNNING. Never let it fall
         # through into FAILED, no matter which watchdog fires.
@@ -1133,14 +1142,17 @@ class NavigationPolicyNode(Node):
                 + '. The task stays in its current state; press A to resume.\033[0m'
             )
             return
-        if self.state != new_state or (new_state == NavState.ERROR and error_msg != self.error_msg):
+        if new_state == NavState.ERROR:
+            new_msg = error_msg if error_msg else "unknown"
+        elif new_state == NavState.FAILED:
+            new_msg = error_msg if error_msg else (reason or "failed")
+        else:
+            new_msg = ""
+        if self.state != new_state or (new_state in (NavState.ERROR, NavState.FAILED) and new_msg != self.error_msg):
             old_state = self.state
             self.state = new_state
             self.last_state_change_time = time.time()
-            if new_state == NavState.ERROR:
-                self.error_msg = error_msg if error_msg else "unknown"
-            else:
-                self.error_msg = ""
+            self.error_msg = new_msg
 
             if new_state == NavState.GOAL_REACHED:
                 self.goal_reached_latched = True
@@ -1154,6 +1166,57 @@ class NavigationPolicyNode(Node):
             )
             # Immediate millisecond-level event dispatch on state transition
             self.publish_status_message()
+
+    def _has_active_task(self):
+        """True when a path or goal is currently being tracked (SCAN has_task)."""
+        tracker = getattr(self, 'path_tracker', None)
+        for method in ('is_active', 'has_path'):
+            fn = getattr(tracker, method, None)
+            if callable(fn):
+                try:
+                    if fn():
+                        return True
+                except Exception:
+                    pass
+        return getattr(self, 'target_pos_w', None) is not None
+
+    def _report_failed_and_idle(self, reason):
+        """SCAN-Planner-compatible failed event: one failed frame, then clear task and go idle."""
+        self._stop_robot()
+        self.set_state(NavState.FAILED, reason=reason)
+        tracker = getattr(self, 'path_tracker', None)
+        if tracker is not None and hasattr(tracker, 'clear'):
+            tracker.clear()
+        self.target_pos_w = None
+        self.target_yaw_w = None
+        self.is_aligning_heading = False
+        for attr in ('heading_align_target_yaw', 'heading_align_terminal_pos',
+                     'heading_align_start_time', 'heading_align_frame_id'):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
+        if hasattr(self, 'heading_align_stable_count'):
+            self.heading_align_stable_count = 0
+        if hasattr(self, 'goal_has_heading'):
+            self.goal_has_heading = False
+        if hasattr(self, 'last_target_pos'):
+            self.last_target_pos = None
+        if hasattr(self, 'is_reset_hidden_state'):
+            self.is_reset_hidden_state = True
+        if hasattr(self, 'slope_gate'):
+            self.slope_gate.reset()
+        if hasattr(self, '_reset_near_goal_align'):
+            try:
+                self._reset_near_goal_align(reset_policy_state=False)
+            except Exception:
+                pass
+        if hasattr(self, '_reset_last_action'):
+            try:
+                self.last_action = self._reset_last_action()
+            except Exception:
+                pass
+        if hasattr(self, 'blocked_detector'):
+            self.blocked_detector.reset(self.robot_odom_time, 0.0)
+        self.set_state(NavState.IDLE, reason="Failed reported, task cleared")
 
     def check_sensor_health(self):
         """Safety watchdog: monitor depth camera frames and trigger error on timeout."""
@@ -1237,12 +1300,12 @@ class NavigationPolicyNode(Node):
         """Format current state as standard JSON string per local_planner_status_diagram (1).html:
         {"state":"<state>", "msgs":[]} (where msgs is a real JSON array []).
         Compatible with multiple msgs styles via self.status_msgs_format:
-          - 'list' / 'array' (default): non-error -> [], error -> [error_msg]
-          - 'string_brackets': non-error -> "[]", error -> '["error_msg"]'
-          - 'empty_string': non-error -> "", error -> error_msg
+          - 'list' / 'array' (default): non-error -> [], error/failed -> [error_msg]
+          - 'string_brackets': non-error -> "[]", error/failed -> '["error_msg"]'
+          - 'empty_string': non-error -> "", error/failed -> error_msg
         """
         curr_state_val = self.state.value
-        is_error = (self.state == NavState.ERROR and bool(self.error_msg))
+        is_error = (self.state in (NavState.ERROR, NavState.FAILED) and bool(self.error_msg))
 
         # If failure reporting is suppressed by user request, never report 'error' or 'failed'
         if not self.report_failure and self.state in (NavState.ERROR, NavState.FAILED):
@@ -1905,30 +1968,47 @@ class NavigationPolicyNode(Node):
                 pass
 
         if cmd in ("pause", "stop"):
-            # Emergency brake and enter STOPPED, automatically retaining current path
-            self.user_pause_latched = True
-            self.set_state(NavState.STOPPED, reason=f"/mission/control received '{cmd}'")
-            self._stop_robot()
-            self.get_logger().warn(f'Navigation STOPPED by /mission/control ("{cmd}"). Current path automatically retained in memory.')
-        elif cmd in ("resume", "continue"):
-            # Resume if active path exists (from STOPPED, IDLE, or FAILED)
-            self.user_pause_latched = False
-            if self.state in (NavState.STOPPED, NavState.IDLE, NavState.FAILED):
-                if self.path_tracker.is_active():
-                    self.goal_reached_latched = False
-                    self.blocked_detector.reset(self.robot_odom_time, self.path_tracker.current_progress)
-                    self.set_state(NavState.RUNNING, reason=f"/mission/control received '{cmd}' (resumed)")
-                    self.get_logger().info('Navigation RESUMED, continuing retained path.')
-                else:
-                    self.set_state(NavState.IDLE, reason=f"/mission/control received '{cmd}' but no active path")
-                    self.get_logger().info('Navigation remains in IDLE: no path retained.')
-            elif self.state == NavState.ERROR:
+            if self.state == NavState.ERROR:
                 self.get_logger().error(
                     '\033[91m' +
-                    f'Cannot resume: Controller is in ERROR state ({self.error_msg}). ' +
-                    'Requires sensor recovery or terminal restart.' +
+                    f"Cannot pause: Controller is in latched ERROR state ({self.error_msg}). " +
+                    'Restart the navigation node to clear.' +
                     '\033[0m'
                 )
+                return
+            self._stop_robot()
+            self.user_pause_latched = True
+            self.mission_pause_latched = True
+            # SCAN-Planner semantics: stopped is only reported when a task exists;
+            # pause with no active task stays idle.
+            if self._has_active_task():
+                self.set_state(NavState.STOPPED, reason=f"/mission/control received '{cmd}'")
+                self.get_logger().warn(f'Navigation STOPPED by /mission/control ("{cmd}"). Current task retained in memory.')
+            else:
+                self.set_state(NavState.IDLE, reason=f"/mission/control received '{cmd}' with no active task")
+                self.get_logger().warn(f'/mission/control "{cmd}" received with no active task: state stays IDLE.')
+        elif cmd in ("resume", "continue"):
+            # Resume if an active path/goal exists (from STOPPED, IDLE, or FAILED)
+            self.user_pause_latched = False
+            self.mission_pause_latched = False
+            if self.state == NavState.ERROR:
+                self.get_logger().error(
+                    '\033[91m' +
+                    f'Cannot resume: Controller is in latched ERROR state ({self.error_msg}). ' +
+                    'Restart the navigation node to clear.' +
+                    '\033[0m'
+                )
+            elif self.state in (NavState.STOPPED, NavState.IDLE, NavState.FAILED):
+                if self._has_active_task():
+                    self.goal_reached_latched = False
+                    tracker = getattr(self, 'path_tracker', None)
+                    if tracker is not None and hasattr(tracker, 'is_active') and tracker.is_active():
+                        self.blocked_detector.reset(self.robot_odom_time, tracker.current_progress)
+                    self.set_state(NavState.RUNNING, reason=f"/mission/control received '{cmd}' (resumed)")
+                    self.get_logger().info('Navigation RESUMED, continuing retained task.')
+                else:
+                    self.set_state(NavState.IDLE, reason=f"/mission/control received '{cmd}' but no active task")
+                    self.get_logger().info('Navigation remains in IDLE: no task retained.')
         else:
             self.get_logger().warn(f"Unknown command on {self.stop_topic}: '{msg.data}'. Expected 'pause' or 'resume'.")
 
@@ -1945,13 +2025,13 @@ class NavigationPolicyNode(Node):
         self.goal_is_relative = False
         self.last_goal_rx_time = None
 
-        # Reject path if in fatal unrecovered sensor error (e.g. camera lost)
-        if self.report_failure and self.state == NavState.ERROR and (self.last_depth_time is None or time.time() - self.last_depth_time > self.camera_timeout):
+        # ERROR is latched (SCAN-Planner-compatible): only a node restart clears it.
+        if self.state == NavState.ERROR:
             self._stop_robot()
             self.get_logger().error(
                 '\033[91m' +
-                f'[Path Rejected] Cannot accept new path: camera is lost (state=ERROR, msgs="{self.error_msg}"). ' +
-                'Robot cannot navigate without visual perception. Please restart terminal or recover camera.' +
+                f'[Path Rejected] Cannot accept new path: controller is in latched ERROR (msgs="{self.error_msg}"). ' +
+                'Restart the navigation node to clear.' +
                 '\033[0m'
             )
             return
@@ -1959,8 +2039,8 @@ class NavigationPolicyNode(Node):
         if not path_msg.poses or len(path_msg.poses) == 0:
             self._stop_robot()
             self.path_tracker.clear()
-            self.set_state(NavState.STOPPED, reason="Empty Path received (Task Cancelled)")
-            self.get_logger().warn('Received empty Path segment: Task cancelled, State set to STOPPED.')
+            self.set_state(NavState.IDLE, reason="Empty Path received (Task Cancelled)")
+            self.get_logger().warn('Received empty Path segment: task cancelled, state set to IDLE.')
             return
 
         # 1) Coordinate frame check & TF2 transformation
@@ -2045,11 +2125,12 @@ class NavigationPolicyNode(Node):
         #    retained until "resume". A B emergency stop keeps the task state
         #    RUNNING: the new path is retained, but the robot stays braked and
         #    cannot trip the stall detector while the chassis gate is closed.
-        if self.state == NavState.STOPPED:
+        if self.state == NavState.STOPPED or getattr(self, 'mission_pause_latched', False):
             self._stop_robot()
+            self.set_state(NavState.STOPPED, reason="Paused: new path retained until resume")
             self.get_logger().info(
                 '\033[93m' +
-                f'Received new path segment ({len(pts)} points, {self.path_tracker.total_length:.2f}m) while STOPPED: ' +
+                f'Received new path segment ({len(pts)} points, {self.path_tracker.total_length:.2f}m) while paused: ' +
                 'retained path updated in memory. Robot remains STOPPED until "resume".' +
                 '\033[0m'
             )
@@ -2074,25 +2155,57 @@ class NavigationPolicyNode(Node):
                     '\033[0m'
                 )
 
-    def depth_callback(self, depth_msg: Image):
+    def _setup_depth_subscriptions(self):
+        """Subscribe target depth topic plus known fallback (single/double camera namespace)."""
+        for attr in ('depth_subscriber', 'depth_fallback_subscriber'):
+            sub = getattr(self, attr, None)
+            if sub is not None:
+                self.destroy_subscription(sub)
+                setattr(self, attr, None)
+        self._depth_topic_last_rx = {}
+        self._active_depth_topic = None
+        topics = constants.depth_topic_candidates(self.depth_topic)
+        self.depth_topic_candidates = topics
+        self.depth_subscriber = self.create_subscription(
+            Image, topics[0],
+            (lambda msg, topic=topics[0]: self.depth_callback(msg, source_topic=topic)),
+            10,
+        )
+        if len(topics) > 1:
+            self.depth_fallback_subscriber = self.create_subscription(
+                Image, topics[1],
+                (lambda msg, topic=topics[1]: self.depth_callback(msg, source_topic=topic)),
+                10,
+            )
+        if len(topics) > 1:
+            log = self.get_logger()
+            log.info(f'[Depth] subscribing primary={topics[0]} fallback={topics[1]}')
+
+    def depth_callback(self, depth_msg: Image, source_topic=None):
         """Process depth image and trigger policy execution.
 
         Args:
             depth_msg: Depth image from the camera
+            source_topic: Topic the image arrived on (primary or fallback)
         """
+        source = source_topic or self.depth_topic
+        now = time.time()
+        last_rx = getattr(self, '_depth_topic_last_rx', None)
+        if last_rx is None:
+            last_rx = {}
+            self._depth_topic_last_rx = last_rx
+        last_rx[source] = now
+        if source != self.depth_topic:
+            primary_last = last_rx.get(self.depth_topic, 0.0)
+            if (now - primary_last) < constants.DEPTH_FALLBACK_SWITCH_WINDOW:
+                # Primary topic is alive; ignore duplicate frames from the fallback topic.
+                return
+        if getattr(self, '_active_depth_topic', None) != source:
+            self._active_depth_topic = source
+            self.get_logger().info(f'[Depth] active depth topic: {source}')
+
         # Update timestamp of last received depth frame
         self.last_depth_time = time.time()
-
-        # If previously halted due to camera loss, auto-recover if path is active
-        if self.state == NavState.ERROR and self.error_msg in ("zed_camera_lost", "camera_lost"):
-            if self.path_tracker.is_active():
-                self.get_logger().info(
-                    '\033[92m' +
-                    '[Safety Watchdog] Camera depth frames recovered! Resuming path tracking -> RUNNING.' +
-                    '\033[0m'
-                )
-                self.blocked_detector.reset(self.robot_odom_time, self.path_tracker.current_progress)
-                self.set_state(NavState.RUNNING, reason="Camera depth resumed")
 
         # 1) Don't proceed until odometry has come in at least once
         if not self.odom_ready:
@@ -2366,16 +2479,16 @@ class NavigationPolicyNode(Node):
                 self.blocked_detector.reset(self.robot_odom_time, progress_s)
             elif self.blocked_detector.update(self.robot_odom_time, progress_s, robot_vel_xy):
                 if self.report_failure:
-                    self._stop_robot()
-                    self.set_state(
-                        NavState.FAILED,
-                        reason=f"Stalled: progress < {self.blocked_dist_threshold}m and vel < {self.blocked_vel_threshold}m/s for {self.blocked_timeout}s"
+                    failure_reason = (
+                        f"Stalled: progress < {self.blocked_dist_threshold}m and vel < {self.blocked_vel_threshold}m/s "
+                        f"for {self.blocked_timeout}s"
                     )
                     self.get_logger().warn(
                         '\033[91m' +
-                        f'[Path] Robot is BLOCKED / STALLED! Stopped moving, state -> FAILED (awaiting upper layer replan or intervention).' +
+                        '[Path] Robot is BLOCKED / STALLED! Reporting FAILED (single-shot) then IDLE, task cleared.' +
                         '\033[0m'
                     )
+                    self._report_failed_and_idle(failure_reason)
                     return
                 else:
                     self.get_logger().info(
@@ -2642,6 +2755,7 @@ class NavigationPolicyNode(Node):
             self.is_abort_goal = False
             self.goal_reached_latched = False
             self.user_pause_latched = False
+            self.mission_pause_latched = False
             self.unlock_chassis()
 
             if self.path_tracker.has_path():
@@ -3073,9 +3187,11 @@ class NavigationPolicyNode(Node):
         self.heading_align_start_time = None
         self.heading_align_stable_count = 0
         self.heading_align_frame_id = None
-        if self.state == NavState.STOPPED:
+        if self.state == NavState.STOPPED or getattr(self, 'mission_pause_latched', False):
             # Explicit /mission/control pause: the continuously publishing VLN
             # stream must not override it.
+            self._stop_robot()
+            self.set_state(NavState.STOPPED, reason="Paused: new goal retained until resume")
             self.get_logger().info(
                 'VLN goal updated, but the robot stays STOPPED (mission pause). '
                 'Press A / resume to continue.',
@@ -3193,10 +3309,11 @@ class NavigationPolicyNode(Node):
         self.heading_align_start_time = None
         self.heading_align_stable_count = 0
         self.heading_align_frame_id = None
-        if self.state == NavState.STOPPED:
+        if self.state == NavState.STOPPED or getattr(self, 'mission_pause_latched', False):
             # Explicit /mission/control pause: keep the goal latched and stay
             # STOPPED until A / resume.
             self._stop_robot()
+            self.set_state(NavState.STOPPED, reason="Paused: new goal retained until resume")
             self.get_logger().info(
                 '\033[93m' +
                 'New target received, but the robot stays STOPPED (mission pause). '
