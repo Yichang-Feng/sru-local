@@ -424,13 +424,11 @@ class NavigationPolicyNode(Node):
         # vx at -0.1 m/s while leaving forward motion untouched.
         self.declare_parameter('backward_velocity_limit', 0.1)
         # Policy output shaping (same semantics as the single-point node).
-        # Global mode now defaults to the field-verified B6 shaping:
-        # vy *= 0.2, wz *= 0.3, magnitude limits disabled. The policy has a
-        # systematic lateral/yaw bias on the Go2W depth input; B6 keeps it from
-        # dominating the path target (historical 0.6/1.0 is still selectable).
-        self.declare_parameter('lateral_velocity_scale', 0.2)
+        # Defaults preserve the historical global-mode behaviour:
+        # vy *= 0.6, wz unscaled, magnitude limits disabled.
+        self.declare_parameter('lateral_velocity_scale', 0.6)
         self.declare_parameter('lateral_velocity_limit', 0.0)
-        self.declare_parameter('angular_velocity_scale', 0.3)
+        self.declare_parameter('angular_velocity_scale', 1.0)
         self.declare_parameter('angular_velocity_limit', 0.0)
         self.declare_parameter('segment_arrive_threshold', getattr(constants, 'SEGMENT_ARRIVE_THRESHOLD', 0.20))
         self.declare_parameter('blocked_timeout', getattr(constants, 'BLOCKED_TIMEOUT', 4.0))
@@ -506,12 +504,12 @@ class NavigationPolicyNode(Node):
         self.backward_velocity_limit = float(self.get_parameter('backward_velocity_limit').value)
         if self.lateral_velocity_scale < 0.0:
             self.get_logger().warn(
-                f'Invalid lateral_velocity_scale={self.lateral_velocity_scale}; using 0.2.')
-            self.lateral_velocity_scale = 0.2
+                f'Invalid lateral_velocity_scale={self.lateral_velocity_scale}; using 0.6.')
+            self.lateral_velocity_scale = 0.6
         if self.angular_velocity_scale < 0.0:
             self.get_logger().warn(
-                f'Invalid angular_velocity_scale={self.angular_velocity_scale}; using 0.3.')
-            self.angular_velocity_scale = 0.3
+                f'Invalid angular_velocity_scale={self.angular_velocity_scale}; using 1.0.')
+            self.angular_velocity_scale = 1.0
         if self.lateral_velocity_limit < 0.0:
             self.lateral_velocity_limit = 0.0
         if self.angular_velocity_limit < 0.0:

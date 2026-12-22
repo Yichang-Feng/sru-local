@@ -168,14 +168,14 @@ def generate_launch_description():
         'backward_velocity_limit', default_value='0.1',
         description='策略输出后退速度限幅（正值幅值，m/s；默认 0.1 即 vx >= -0.1 m/s，0 关闭）')
     lateral_velocity_scale_arg = DeclareLaunchArgument(
-        'lateral_velocity_scale', default_value='0.2',
-        description='策略横向速度 vy 缩放系数（默认 0.2=B6；历史全局行为 0.6）')
+        'lateral_velocity_scale', default_value='0.6',
+        description='策略横向速度 vy 缩放系数（默认 0.6=全局历史行为；单点 B6 为 0.2）')
     lateral_velocity_limit_arg = DeclareLaunchArgument(
         'lateral_velocity_limit', default_value='0.0',
         description='策略横向速度 |vy| 限幅（m/s；低通后生效，0 关闭）')
     angular_velocity_scale_arg = DeclareLaunchArgument(
-        'angular_velocity_scale', default_value='0.3',
-        description='策略角速度 wz 缩放系数（默认 0.3=B6；历史全局行为 1.0）')
+        'angular_velocity_scale', default_value='1.0',
+        description='策略角速度 wz 缩放系数（默认 1.0=全局历史行为；单点 B6 为 0.3）')
     angular_velocity_limit_arg = DeclareLaunchArgument(
         'angular_velocity_limit', default_value='0.0',
         description='策略角速度 |wz| 限幅（rad/s；低通后生效，0 关闭）')

@@ -113,9 +113,9 @@ def generate_launch_description():
         arg('terminal_align_abort_dist', '0.60', '放弃转身的距离 (m)'),
         arg('terminal_align_lever_arm', '0.55', '原地旋转杠杆臂 (m)'),
         arg('backward_velocity_limit', '0.1', '策略后退速度限幅 (m/s, 0 关闭)'),
-        arg('lateral_velocity_scale', '0.2', '策略横向速度 vy 缩放 (默认 B6 0.2; 历史全局行为 0.6)'),
+        arg('lateral_velocity_scale', '0.6', '策略横向速度 vy 缩放 (全局历史默认 0.6; B6 为 0.2)'),
         arg('lateral_velocity_limit', '0.0', '策略横向速度 |vy| 限幅 (m/s, 0 关闭)'),
-        arg('angular_velocity_scale', '0.3', '策略角速度 wz 缩放 (默认 B6 0.3; 历史全局行为 1.0)'),
+        arg('angular_velocity_scale', '1.0', '策略角速度 wz 缩放 (全局历史默认 1.0; B6 为 0.3)'),
         arg('angular_velocity_limit', '0.0', '策略角速度 |wz| 限幅 (rad/s, 0 关闭)'),
     ]
 

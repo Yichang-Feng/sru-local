@@ -13,11 +13,11 @@ def _read(rel):
     return (ROOT / rel).read_text(encoding='utf-8')
 
 
-def test_adaptive_node_declares_shaping_params_with_b6_defaults():
+def test_adaptive_node_declares_shaping_params_with_legacy_defaults():
     text = _read('rl_nav_controller/rl_nav_controller_adaptive.py')
-    assert "declare_parameter('lateral_velocity_scale', 0.2)" in text
+    assert "declare_parameter('lateral_velocity_scale', 0.6)" in text
     assert "declare_parameter('lateral_velocity_limit', 0.0)" in text
-    assert "declare_parameter('angular_velocity_scale', 0.3)" in text
+    assert "declare_parameter('angular_velocity_scale', 1.0)" in text
     assert "declare_parameter('angular_velocity_limit', 0.0)" in text
     assert "declare_parameter('backward_velocity_limit', 0.1)" in text
     assert 'add_on_set_parameters_callback(self._on_shaping_parameter_update)' in text
@@ -39,9 +39,9 @@ def test_launch_and_global_profile_expose_shaping_params():
     stairs_launch_text = _read('launch/rl_nav_controller_stairs.launch.py')
     config_text = _read('config/global.yaml')
     for name, default in (
-        ('lateral_velocity_scale', '0.2'),
+        ('lateral_velocity_scale', '0.6'),
         ('lateral_velocity_limit', '0.0'),
-        ('angular_velocity_scale', '0.3'),
+        ('angular_velocity_scale', '1.0'),
         ('angular_velocity_limit', '0.0'),
     ):
         assert f"'{name}', default_value='{default}'" in launch_text
@@ -70,9 +70,9 @@ def _make_node(**attrs):
     from rl_nav_controller.rl_nav_controller_adaptive import NavigationPolicyNode
 
     node = object.__new__(NavigationPolicyNode)
-    node.lateral_velocity_scale = 0.2
+    node.lateral_velocity_scale = 0.6
     node.lateral_velocity_limit = 0.0
-    node.angular_velocity_scale = 0.3
+    node.angular_velocity_scale = 1.0
     node.angular_velocity_limit = 0.0
     node.backward_velocity_limit = 0.1
     node.get_logger = lambda: SimpleNamespace(warn=lambda *a, **k: None)
