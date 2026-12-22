@@ -5,6 +5,8 @@
 （/camera/camera/depth/image_rect_raw，640x480@15 + 滤波）以及相机静态 TF
 （base_link -> camera_link）。全局规划器、底盘桥、定位由团队元仓库的其他模块提供。
 相机和 TF 可分别用 enable_camera:=false / enable_camera_tf:=false 关闭。
+默认相机先启动，SRU 控制器延迟 camera_startup_delay（默认 4.0s）后再拉起；
+启动后 startup_depth_timeout（默认 5.0s）内没有深度帧会直接上报 ERROR(camera_lost)。
 
 输入：/global_path (nav_msgs/Path) 与 /mission/control (std_msgs/String)
 输出：/cmd_vel 与 /local_planner/status
@@ -20,7 +22,7 @@ import os
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, TimerAction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
@@ -116,6 +118,12 @@ def generate_launch_description():
     enable_camera_tf_arg = DeclareLaunchArgument(
         'enable_camera_tf', default_value='true',
         description='同时发布 base_link -> camera_link 静态 TF（默认 true）')
+    camera_startup_delay_arg = DeclareLaunchArgument(
+        'camera_startup_delay', default_value='4.0',
+        description='相机节点先启动，SRU 控制器延迟多久再拉起（秒；enable_camera=false 时不延迟）')
+    startup_depth_timeout_arg = DeclareLaunchArgument(
+        'startup_depth_timeout', default_value='5.0',
+        description='SRU 启动后多久仍未收到任何深度帧即上报 ERROR (s)')
     min_depth_arg = DeclareLaunchArgument('min_depth', default_value='0.15', description='最小有效深度 (m)')
     max_depth_arg = DeclareLaunchArgument('max_depth', default_value='10.0', description='最大有效深度 (m)')
     auto_unlock_bridge_arg = DeclareLaunchArgument(
@@ -178,6 +186,8 @@ def generate_launch_description():
             'odom_topic': LaunchConfiguration('odom_topic'),
             'depth_topic': LaunchConfiguration('depth_topic'),
             'min_depth': PythonExpression(["float('", LaunchConfiguration('min_depth'), "')"]),
+            'startup_depth_timeout': PythonExpression(
+                ["float('", LaunchConfiguration('startup_depth_timeout'), "')"]),
             'max_depth': PythonExpression(["float('", LaunchConfiguration('max_depth'), "')"]),
             'auto_unlock_bridge': PythonExpression(
                 ["'true' == '", LaunchConfiguration('auto_unlock_bridge'), "'"]),
@@ -239,6 +249,8 @@ def generate_launch_description():
         enable_camera_arg,
         camera_config_arg,
         enable_camera_tf_arg,
+        camera_startup_delay_arg,
+        startup_depth_timeout_arg,
         min_depth_arg,
         max_depth_arg,
         auto_unlock_bridge_arg,
@@ -257,7 +269,15 @@ def generate_launch_description():
         terminal_align_enter_dist_arg,
         door_speed_boost_arg,
         backward_velocity_limit_arg,
-        global_node,
+        # RealSense starts first; the SRU controller starts after camera_startup_delay
+        # (skipped when enable_camera:=false) so startup health checks see depth frames.
+        TimerAction(
+            period=PythonExpression([
+                "0.0 if '", LaunchConfiguration('enable_camera'),
+                "'.strip().lower() in ('false', '0', 'no', 'off') else float('",
+                LaunchConfiguration('camera_startup_delay'), "')"]),
+            actions=[global_node],
+        ),
         OpaqueFunction(function=_camera_node),
         camera_tf_node,
     ])

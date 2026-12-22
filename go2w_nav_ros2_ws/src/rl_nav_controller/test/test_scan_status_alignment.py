@@ -10,6 +10,7 @@ Pins:
 import json
 import os
 import sys
+import time
 import types
 
 import pytest
@@ -141,3 +142,46 @@ def test_pause_with_task_reports_stopped():
     node.mission_control_callback(String(data='pause'))
     assert node.state == NavState.STOPPED
     assert node.published[-1]['state'] == 'stopped'
+
+
+def test_missing_camera_reports_error_at_startup_without_path():
+    node = _node()
+    node.state = NavState.IDLE
+    node.last_depth_time = None
+    node.startup_time = 0.0
+    node.startup_depth_timeout = 5.0
+    node.camera_timeout = 2.0
+    node.check_sensor_health()
+    assert node.state == NavState.ERROR
+    assert node.error_msg == 'camera_lost'
+    assert node.published[-1] == {'state': 'error', 'msgs': ['camera_lost']}
+
+
+def test_startup_grace_and_live_depth_do_not_error():
+    node = _node()
+    node.state = NavState.IDLE
+    node.last_depth_time = None
+    node.startup_time = time.time()
+    node.startup_depth_timeout = 5.0
+    node.camera_timeout = 2.0
+    node.check_sensor_health()
+    assert node.state == NavState.IDLE
+
+    node.startup_time = 0.0
+    node.last_depth_time = time.time()
+    node.check_sensor_health()
+    assert node.state == NavState.IDLE
+
+
+def test_depth_loss_while_idle_reports_latched_error():
+    node = _node()
+    node.state = NavState.IDLE
+    node.last_depth_time = time.time() - 10.0
+    node.startup_time = time.time() - 100.0
+    node.startup_depth_timeout = 5.0
+    node.camera_timeout = 2.0
+    node.check_sensor_health()
+    assert node.state == NavState.ERROR
+    assert node.error_msg == 'camera_lost'
+    node.set_state(NavState.IDLE)
+    assert node.state == NavState.ERROR

@@ -421,6 +421,7 @@ class NavigationPolicyNode(Node):
         self.declare_parameter('path_start_max_dist', getattr(constants, 'PATH_START_MAX_DIST', 2.5))
         self.declare_parameter('status_heartbeat_frequency', getattr(constants, 'STATUS_HEARTBEAT_FREQUENCY', 1.0))
         self.declare_parameter('camera_timeout', getattr(constants, 'CAMERA_TIMEOUT', 2.0))
+        self.declare_parameter('startup_depth_timeout', 5.0)  # grace after startup before first depth frame -> ERROR
         self.declare_parameter('goal_reached_timeout', getattr(constants, 'DEFAULT_GOAL_REACHED_TIMEOUT', 1.0))
         self.declare_parameter('report_failure', getattr(constants, 'REPORT_FAILURE', True))
         self.declare_parameter('path_frame_id', '')
@@ -481,6 +482,7 @@ class NavigationPolicyNode(Node):
         self.path_start_max_dist = float(self.get_parameter('path_start_max_dist').value)
         self.status_heartbeat_freq = float(self.get_parameter('status_heartbeat_frequency').value)
         self.camera_timeout = float(self.get_parameter('camera_timeout').value)
+        self.startup_depth_timeout = float(self.get_parameter('startup_depth_timeout').value)
         self.goal_reached_timeout = float(self.get_parameter('goal_reached_timeout').value)
         self.configured_path_frame_id = str(self.get_parameter('path_frame_id').value).strip()
         self.depth_topic = str(self.get_parameter('depth_topic').value).strip()
@@ -693,6 +695,7 @@ class NavigationPolicyNode(Node):
         self.depth_image = None
         self.last_depth_time = None
         self.last_state_change_time = time.time()
+        self.startup_time = time.time()
 
         # State variables - Navigation
         self.target_pos_w = None
@@ -1138,32 +1141,51 @@ class NavigationPolicyNode(Node):
         self.set_state(NavState.IDLE, reason="Failed reported, task cleared")
 
     def check_sensor_health(self):
-        """Safety watchdog: monitor depth camera frames and trigger error on timeout."""
-        if self.state == NavState.RUNNING:
-            now = time.time()
-            if self.last_depth_time is None:
-                elapsed = now - self.last_state_change_time
-            else:
-                elapsed = now - self.last_depth_time
+        """Safety watchdog: monitor depth frames from node startup (not only while RUNNING).
 
-            if elapsed > self.camera_timeout:
-                if self.report_failure:
-                    self._stop_robot()
-                    self.set_state(
-                        NavState.ERROR,
-                        reason=f"Camera depth frame timeout ({elapsed:.1f}s > {self.camera_timeout:.1f}s)",
-                        error_msg="camera_lost"
-                    )
-                    self.get_logger().error(
-                        '\033[91m' +
-                        f'[Safety Watchdog] Camera depth frames lost ({elapsed:.1f}s > {self.camera_timeout:.1f}s)! Robot stopped, state -> ERROR (msgs="camera_lost").' +
-                        '\033[0m'
-                    )
-                else:
-                    self.get_logger().warn(
-                        f'[Safety Watchdog] Camera depth frame delayed ({elapsed:.1f}s > {self.camera_timeout:.1f}s), waiting for frame (report_failure=False)...',
-                        throttle_duration_sec=3.0
-                    )
+        - before the first depth frame: timeout = startup_depth_timeout (grace for camera warmup)
+        - after depth frames have arrived: timeout = camera_timeout (runtime loss)
+        A missing camera therefore reports ERROR -> /local_planner/status (msgs=["camera_lost"])
+        right after startup, without waiting for a global path / mission command.
+        """
+        if self.state == NavState.ERROR:
+            return
+        now = time.time()
+        if self.last_depth_time is None:
+            elapsed = now - getattr(self, 'startup_time', self.last_state_change_time)
+            timeout = getattr(self, 'startup_depth_timeout', self.camera_timeout)
+            phase = 'startup'
+        else:
+            elapsed = now - self.last_depth_time
+            timeout = self.camera_timeout
+            phase = 'runtime'
+        if elapsed <= timeout:
+            return
+
+        if phase == 'startup':
+            reason = (f"Camera depth frame not received since startup "
+                      f"({elapsed:.1f}s > startup_depth_timeout {timeout:.1f}s)")
+        else:
+            reason = f"Camera depth frame timeout ({elapsed:.1f}s > {timeout:.1f}s)"
+
+        if self.report_failure:
+            self._stop_robot()
+            self.set_state(
+                NavState.ERROR,
+                reason=reason,
+                error_msg="camera_lost"
+            )
+            self.get_logger().error(
+                '\033[91m' +
+                f'[Safety Watchdog] {reason}! Robot stopped, state -> ERROR (msgs="camera_lost"). ' +
+                'Restart the navigation node after the camera recovers.' +
+                '\033[0m'
+            )
+        else:
+            self.get_logger().warn(
+                f'[Safety Watchdog] {reason}, waiting for frame (report_failure=False)...',
+                throttle_duration_sec=3.0
+            )
 
     def check_goal_stream_timeout(self):
         """Brake when the optional VLN goal-stream watchdog expires.

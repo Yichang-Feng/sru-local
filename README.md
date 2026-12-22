@@ -274,7 +274,7 @@ ros2 topic pub /goal_pose geometry_msgs/msg/PoseStamped \
 
 ### 3.3 全局路径启动
 
-`sru_global.launch.py` 默认同时启动 SRU 控制器 `rl_nav_controller_stairs`、RealSense 深度相机节点（`realsense2_camera_node`，640×480@15 + 滤波配置）以及 `base_link -> camera_link` 静态 TF；不启动全局规划器、任务管理器、底盘桥或定位。相机/TF 可用 `enable_camera:=false`、`enable_camera_tf:=false` 关闭，相机参数文件可用 `camera_config:=<yaml>` 覆盖：
+`sru_global.launch.py` 默认同时启动 SRU 控制器 `rl_nav_controller_stairs`、RealSense 深度相机节点（`realsense2_camera_node`，640×480@15 + 滤波配置）以及 `base_link -> camera_link` 静态 TF；不启动全局规划器、任务管理器、底盘桥或定位。相机/TF 可用 `enable_camera:=false`、`enable_camera_tf:=false` 关闭，相机参数文件可用 `camera_config:=<yaml>` 覆盖。默认相机先启动，SRU 控制器延迟 `camera_startup_delay`（默认 4.0 s；`enable_camera=false` 时不延迟）后拉起；节点启动后若 `startup_depth_timeout`（默认 5.0 s）内仍未收到任何深度帧，会直接上报 `error`（`msgs=["camera_lost"]`），无需等到全局路径下发才报错：
 
 ```bash
 source sru_ws/setup_sru.bash
@@ -392,7 +392,7 @@ Task Manager 当前接受以下最小 JSON schema：
 | `goal_reached` | 完成当前目标，进入 dwell 或任务完成流程（SRU 随后立即回落 `idle`） |
 | `stopped` | 确认 pause/stop；或作为外部暂停（仅存在活动任务时 `/mission/control=pause` 才报 `stopped`，无任务时保持 `idle`） |
 | `failed` | 软故障单发事件：SRU 发一帧带失败原因 `msgs` 的 `failed` 后自动回落 `idle` 并清空当前任务（与 SCAN-Planner 一致，Task Manager 据此收尾） |
-| `error` | 锁存终态：相机断流等硬故障触发，需重启节点才能清除，不会自动恢复 |
+| `error` | 锁存终态：相机启动后收不到深度帧（`startup_depth_timeout`）或运行中断流（`camera_timeout`）触发，节点启动阶段即会上报，需重启节点才能清除，不会自动恢复 |
 
 > **手柄 B 急停不产生 `stopped`**：B / `/motion_enabled=false` 期间 SRU 持续上报 `running`（任务仍在进行），Task Manager 不会收到暂停确认；停止任务请发送 `/mission/control=pause`。B 期间停滞窗口持续清零且 `failed` 转移被拒绝，按 A 后重新计时，4.0s 无位移才报一次 `failed` 并回落 `idle`。
 
