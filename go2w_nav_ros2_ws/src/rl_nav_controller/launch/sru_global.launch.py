@@ -179,6 +179,12 @@ def generate_launch_description():
     angular_velocity_limit_arg = DeclareLaunchArgument(
         'angular_velocity_limit', default_value='0.0',
         description='策略角速度 |wz| 限幅（rad/s；低通后生效，0 关闭）')
+    use_fixed_hidden_state_arg = DeclareLaunchArgument(
+        'use_fixed_hidden_state', default_value='true',
+        description='新任务是否用固定初始 LSTM 隐状态（deployment_policies/fixed_hidden_state.npz）替代全零 h/c；false 回退全零')
+    fixed_hidden_state_path_arg = DeclareLaunchArgument(
+        'fixed_hidden_state_path', default_value='',
+        description='固定初始隐状态 .npz 路径（留空自动使用模型同目录 fixed_hidden_state.npz）')
 
     global_node = Node(
         package='rl_nav_controller',
@@ -243,6 +249,9 @@ def generate_launch_description():
                 ["float('", LaunchConfiguration('angular_velocity_scale'), "')"]),
             'angular_velocity_limit': PythonExpression(
                 ["float('", LaunchConfiguration('angular_velocity_limit'), "')"]),
+            'use_fixed_hidden_state': PythonExpression(
+                ["'true' == '", LaunchConfiguration('use_fixed_hidden_state'), "'"]),
+            'fixed_hidden_state_path': LaunchConfiguration('fixed_hidden_state_path'),
         }],
         remappings=[
             ('/path_manager/path_manager_ros/nav_vel', LaunchConfiguration('cmd_vel_topic')),
@@ -298,6 +307,8 @@ def generate_launch_description():
         lateral_velocity_limit_arg,
         angular_velocity_scale_arg,
         angular_velocity_limit_arg,
+        use_fixed_hidden_state_arg,
+        fixed_hidden_state_path_arg,
         # RealSense starts first; the SRU controller starts after camera_startup_delay
         # (skipped when enable_camera:=false) so startup health checks see depth frames.
         TimerAction(

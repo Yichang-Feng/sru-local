@@ -73,6 +73,7 @@ SRU_BUILD_WS=$HOME/sru-local ./sru_ws/start_global_sru.sh
 | `backward_velocity_limit` | 0.1 m/s |
 | `lateral_velocity_scale` / `angular_velocity_scale` | 0.6 / 1.0（全局历史行为；B6 为 0.2 / 0.3） |
 | `lateral_velocity_limit` / `angular_velocity_limit` | 0.0 / 0.0（关闭） |
+| `use_fixed_hidden_state` / `fixed_hidden_state_path` | `true` / 空（自动加载模型同目录 `fixed_hidden_state.npz`） |
 | `depth_topic` | `/camera/camera/depth/image_rect_raw`（自动兼容 `/camera/depth/image_rect_raw`） |
 
 深度话题兼容：`rl_nav_controller`（单点）、`rl_nav_controller_adaptive`、`rl_nav_controller_stairs`（全局）
@@ -262,7 +263,7 @@ ros2 launch rl_nav_controller sru_local.launch.py
 - 新的相对目标会覆盖上一目标，并按收到该消息时的机器人位姿重新锁定世界目标。
 - 单点模式的 S 形/蛇形归因与数据记录：`./sru_ws/start_local_sru.sh --record --debug-trace` 会同时记录两路里程计、IMU、原始目标、策略每步输入输出与深度图；离线用 `python3 sru_ws/tools/analyze_sru_run.py <会话目录>` 分析。参数 `odom_twist_frame`（`world|base`）用于兼容不同 Super-LIO 版本；**单点与全局模式现默认 `base`**：2026-12-21 实机录包运动学验证表明 `/lio/robo/odom` 的 twist 为 child/base 系（`R(yaw)·twist` 与位置导数相关 0.92–0.96），此前"world 系"的结论来自车头 yaw 基本为 0 的直行测试（两种解释不可区分）。若按 `world` 处理会多旋转一次 `R(yaw)⁻¹`，机器人转向 150°+ 时速度观测被时变旋转，策略会陷入持续饱和转向的原地绕圈极限环（全局模式 2026-12-21 两次录包 R182505/R182831 即此问题，修复后复测见 `rl_nav_controller_adaptive.py` 的 `odom_twist_frame`）；旧版 Super-LIO 若确实发布 world 系 twist，可显式传 `odom_twist_frame:=world` 回退。详见 `sru_ws/tools/README.md`。
 - 策略输出整形参数（在线可调；**单点默认采用 B6**，全局模式同样支持并在 `sru_global.launch.py` / `config/global.yaml` 暴露，默认保持全局历史行为 `lateral_velocity_scale=0.6`、`angular_velocity_scale=1.0`、两个 limit 关闭；要对齐 B6 传 `lateral_velocity_scale:=0.2 angular_velocity_scale:=0.3`，也可以运行中用 `ros2 param set /rl_nav_controller <参数> <值>` 修改）：`lateral_velocity_scale`（默认 0.2，乘在策略 `vy` 上）、`lateral_velocity_limit`（默认 0 关闭，低通/软启动后对 `|vy|` 限幅 m/s）、`angular_velocity_scale`（默认 0.3，低通前等比缩放策略 `wz`）、`angular_velocity_limit`（默认 0 关闭，对 `|wz|` 限幅 rad/s）、`backward_velocity_limit`（默认 0.1，正值幅值 m/s，低通/软启动后将后退速度钳制为 `vx ≥ -0.1 m/s`，前向不限；0 关闭。深度相机看不到身后/身侧，后退是盲动，限速用于减轻狭窄空间盲退碰墙）。2026-12-14 实机 3 m 正前方 A/B（B6 相对历史默认 0.6/1.0）：横向 RMS 0.185→0.108 m（−42%）、机器人航向摆幅 38.8→22.8°（−41%）、实际 `wz` RMS 27.1→13.1°/s（−52%）、峰值 53.3→24.8°/s（−53%）、偏航角加速度 140→75°/s²（−46%），到达时间 3.50→3.79 s（+0.3 s）；绕障仍可完成但转向变慢。复现历史行为请显式传 `--lateral-velocity-scale 0.6 --angular-velocity-scale 1.0`。各轮 A/B 记录与 B3 备选见 `sru_ws/tools/TEST_PLAN_S_WAVE.md`。
-- 任务间策略状态：收到新的全局任务（当前无活动路径，或新路径终点相对当前任务终点移动 > 0.5 m）时，节点会重置策略 LSTM hidden/cell 状态、`last_action` 与低通滤波状态（`prev_cmd`），避免上一条路线、人工挪车或长时间暂停留下的状态影响新任务；同一任务内的路径重规划（终点不变）保留策略状态。任务完成/取消时同样复位。
+- 任务间策略状态：收到新的全局任务（当前无活动路径，或新路径终点相对当前任务终点移动 > 0.5 m）时，节点会重置策略 LSTM hidden/cell 状态、`last_action` 与低通滤波状态（`prev_cmd`），避免上一条路线、人工挪车或长时间暂停留下的状态影响新任务；同一任务内的路径重规划（终点不变）保留策略状态。任务完成/取消时同样复位。默认新任务重置时 LSTM hidden/cell 不再置零，而是加载 `deployment_policies/fixed_hidden_state.npz` 中的固定初始隐状态（由 2026-12-22 16:26 录制离线回放中成功跟踪段末隐状态平均得到），以减轻零隐状态冷启动时的右偏；可通过 `use_fixed_hidden_state:=false`（或 `ros2 param`）回退为全零初始化，`fixed_hidden_state_path` 可指定自定义 npz（键 `h`、`c`，形状 `(1,1,512)`）。
 - 手柄 B / `/motion_enabled=false` 是**底盘急停**：立即刹停，但导航状态保持 `running`（任务未中止）、路径/目标保留，且急停期间永不判 `failed`；只有 `/mission/control=pause` 才进入 `stopped`。手柄 A 清除急停并重新开始 4.0 s 停滞计时，此后 4.0s 无位移才上报一次 `failed`（单发，`msgs` 带失败原因），随后自动回落 `idle` 并清空当前任务；`/mission/control=resume` 恢复 `stopped`。
 
 单点目标示例：

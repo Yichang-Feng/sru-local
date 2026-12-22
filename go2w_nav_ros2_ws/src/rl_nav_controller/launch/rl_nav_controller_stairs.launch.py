@@ -117,6 +117,8 @@ def generate_launch_description():
         arg('lateral_velocity_limit', '0.0', '策略横向速度 |vy| 限幅 (m/s, 0 关闭)'),
         arg('angular_velocity_scale', '1.0', '策略角速度 wz 缩放 (全局历史默认 1.0; B6 为 0.3)'),
         arg('angular_velocity_limit', '0.0', '策略角速度 |wz| 限幅 (rad/s, 0 关闭)'),
+        arg('use_fixed_hidden_state', 'true', '新任务用固定初始 LSTM 隐状态替代全零 (false 回退全零)'),
+        arg('fixed_hidden_state_path', '', '固定初始隐状态 .npz 路径 (留空用模型同目录 fixed_hidden_state.npz)'),
     ]
 
     parameters = {
@@ -177,6 +179,8 @@ def generate_launch_description():
         'lateral_velocity_limit': _float('lateral_velocity_limit'),
         'angular_velocity_scale': _float('angular_velocity_scale'),
         'angular_velocity_limit': _float('angular_velocity_limit'),
+        'use_fixed_hidden_state': _bool('use_fixed_hidden_state'),
+        'fixed_hidden_state_path': LaunchConfiguration('fixed_hidden_state_path'),
     }
 
     stairs_node = Node(

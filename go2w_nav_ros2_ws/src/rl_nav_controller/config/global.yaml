@@ -43,4 +43,9 @@ rl_nav_controller:
     lateral_velocity_limit: 0.0
     angular_velocity_scale: 1.0
     angular_velocity_limit: 0.0
+    # 固定初始 LSTM 隐状态：新任务重置策略状态时不再使用全零 h/c，而是加载
+    # deployment_policies/fixed_hidden_state.npz（成功跟踪段末隐状态平均），
+    # 以减轻零隐状态冷启动的右偏。false 回退到全零初始化。
+    use_fixed_hidden_state: true
+    fixed_hidden_state_path: ''
     backward_velocity_limit: 0.1

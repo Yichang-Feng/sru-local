@@ -102,12 +102,15 @@ class LearningModel:
                 - c_out: [1, batch, 512]
     """
 
-    def __init__(self, preprocess_model_path, policy_model_path):
+    def __init__(self, preprocess_model_path, policy_model_path, fixed_hidden_state_path=None):
         """Initialize learning model with preprocessing and policy networks.
 
         Args:
             preprocess_model_path: Path to depth image preprocessing model (.onnx)
             policy_model_path: Path to navigation policy model (.onnx)
+            fixed_hidden_state_path: Optional .npz with fixed initial LSTM h/c
+                (keys ``h`` and ``c``, shape [1, 1, 512]). When set,
+                reset_hidden_state() restores this state instead of zeros.
         """
         # Determine available execution providers
         available_providers = ort.get_available_providers()
@@ -156,6 +159,10 @@ class LearningModel:
         # Initialize LSTM hidden states
         self._h_state = np.zeros((1, 1, LSTM_HIDDEN_DIM), dtype=np.float32)
         self._c_state = np.zeros((1, 1, LSTM_HIDDEN_DIM), dtype=np.float32)
+        self._fixed_h_state = None
+        self._fixed_c_state = None
+        if fixed_hidden_state_path:
+            self.load_fixed_hidden_state(fixed_hidden_state_path)
 
         # Policy output scaling
         self._policy_scale = np.array(constants.POLICY_SCALE, dtype=np.float32)
@@ -227,10 +234,43 @@ class LearningModel:
         target_pos = np.concatenate((target_pos, dist_log), axis=-1).reshape(-1)
         return target_pos, target_vec_b
 
+    def load_fixed_hidden_state(self, path):
+        """Load a fixed initial LSTM (h, c) state from an .npz file.
+
+        Returns True on success. On any error the fixed state is cleared and
+        reset_hidden_state() falls back to zeros.
+        """
+        expected_shape = (1, 1, LSTM_HIDDEN_DIM)
+        try:
+            data = np.load(os.path.expanduser(path))
+            h = np.asarray(data['h'], dtype=np.float32)
+            c = np.asarray(data['c'], dtype=np.float32)
+            if h.shape != expected_shape or c.shape != expected_shape:
+                raise ValueError(
+                    f'expected h/c shape {expected_shape}, got {h.shape}/{c.shape}')
+            if not (np.isfinite(h).all() and np.isfinite(c).all()):
+                raise ValueError('non-finite values in hidden state')
+            self._fixed_h_state = np.array(h, dtype=np.float32, copy=True)
+            self._fixed_c_state = np.array(c, dtype=np.float32, copy=True)
+            return True
+        except Exception as exc:
+            self._fixed_h_state = None
+            self._fixed_c_state = None
+            print('\033[93m' + f'Failed to load fixed hidden state {path!r}: {exc}; '
+                  'falling back to zero initialization.' + '\033[0m')
+            return False
+
+    def has_fixed_hidden_state(self):
+        return self._fixed_h_state is not None and self._fixed_c_state is not None
+
     def reset_hidden_state(self):
-        """Reset the LSTM hidden states to zeros."""
-        self._h_state = np.zeros((1, 1, LSTM_HIDDEN_DIM), dtype=np.float32)
-        self._c_state = np.zeros((1, 1, LSTM_HIDDEN_DIM), dtype=np.float32)
+        """Reset the LSTM hidden states to the fixed initial state or zeros."""
+        if self.has_fixed_hidden_state():
+            self._h_state = self._fixed_h_state.copy()
+            self._c_state = self._fixed_c_state.copy()
+        else:
+            self._h_state = np.zeros((1, 1, LSTM_HIDDEN_DIM), dtype=np.float32)
+            self._c_state = np.zeros((1, 1, LSTM_HIDDEN_DIM), dtype=np.float32)
 
     def predict(
         self,
@@ -430,6 +470,11 @@ class NavigationPolicyNode(Node):
         self.declare_parameter('lateral_velocity_limit', 0.0)
         self.declare_parameter('angular_velocity_scale', 1.0)
         self.declare_parameter('angular_velocity_limit', 0.0)
+        # Fixed initial LSTM state for new tasks. A stable non-zero (h, c)
+        # avoids the cold-start right-drift bias of zero initialization; set
+        # use_fixed_hidden_state=false to restore the legacy all-zero reset.
+        self.declare_parameter('use_fixed_hidden_state', True)
+        self.declare_parameter('fixed_hidden_state_path', '')
         self.declare_parameter('segment_arrive_threshold', getattr(constants, 'SEGMENT_ARRIVE_THRESHOLD', 0.20))
         self.declare_parameter('blocked_timeout', getattr(constants, 'BLOCKED_TIMEOUT', 4.0))
         self.declare_parameter('blocked_dist_threshold', getattr(constants, 'BLOCKED_DIST_THRESHOLD', 0.1))
@@ -682,10 +727,31 @@ class NavigationPolicyNode(Node):
 
         # Utilities
         self.bridge = CvBridge()
+        self.use_fixed_hidden_state = bool(self.get_parameter('use_fixed_hidden_state').value)
+        fixed_hidden_state_path = str(self.get_parameter('fixed_hidden_state_path').value).strip()
+        if self.use_fixed_hidden_state:
+            if not fixed_hidden_state_path:
+                fixed_hidden_state_path = os.path.join(
+                    os.path.dirname(preprocess_model_path), 'fixed_hidden_state.npz')
+            fixed_hidden_state_path = os.path.expanduser(fixed_hidden_state_path)
+            if not os.path.isfile(fixed_hidden_state_path):
+                self.get_logger().warn(
+                    f'use_fixed_hidden_state=true but {fixed_hidden_state_path!r} not found; '
+                    'falling back to zero LSTM initialization.')
+                fixed_hidden_state_path = None
+        else:
+            fixed_hidden_state_path = None
+        self.fixed_hidden_state_path = fixed_hidden_state_path
         self.model = LearningModel(
             preprocess_model_path=preprocess_model_path,
-            policy_model_path=policy_model_path
+            policy_model_path=policy_model_path,
+            fixed_hidden_state_path=fixed_hidden_state_path
         )
+        if self.model.has_fixed_hidden_state():
+            self.get_logger().info(
+                f'Fixed LSTM initial state enabled: {fixed_hidden_state_path}')
+        else:
+            self.get_logger().info('LSTM initial state reset: zeros')
         self.waypoint_manager = WaypointManager(self.get_logger())
         self.visualization_manager = VisualizationManager(self)
 
