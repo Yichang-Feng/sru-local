@@ -424,11 +424,13 @@ class NavigationPolicyNode(Node):
         # vx at -0.1 m/s while leaving forward motion untouched.
         self.declare_parameter('backward_velocity_limit', 0.1)
         # Policy output shaping (same semantics as the single-point node).
-        # Defaults preserve the historical global-mode behaviour:
-        # vy *= 0.6, wz unscaled, magnitude limits disabled.
-        self.declare_parameter('lateral_velocity_scale', 0.6)
+        # Global mode now defaults to the field-verified B6 shaping:
+        # vy *= 0.2, wz *= 0.3, magnitude limits disabled. The policy has a
+        # systematic lateral/yaw bias on the Go2W depth input; B6 keeps it from
+        # dominating the path target (historical 0.6/1.0 is still selectable).
+        self.declare_parameter('lateral_velocity_scale', 0.2)
         self.declare_parameter('lateral_velocity_limit', 0.0)
-        self.declare_parameter('angular_velocity_scale', 1.0)
+        self.declare_parameter('angular_velocity_scale', 0.3)
         self.declare_parameter('angular_velocity_limit', 0.0)
         self.declare_parameter('segment_arrive_threshold', getattr(constants, 'SEGMENT_ARRIVE_THRESHOLD', 0.20))
         self.declare_parameter('blocked_timeout', getattr(constants, 'BLOCKED_TIMEOUT', 4.0))
@@ -504,12 +506,12 @@ class NavigationPolicyNode(Node):
         self.backward_velocity_limit = float(self.get_parameter('backward_velocity_limit').value)
         if self.lateral_velocity_scale < 0.0:
             self.get_logger().warn(
-                f'Invalid lateral_velocity_scale={self.lateral_velocity_scale}; using 0.6.')
-            self.lateral_velocity_scale = 0.6
+                f'Invalid lateral_velocity_scale={self.lateral_velocity_scale}; using 0.2.')
+            self.lateral_velocity_scale = 0.2
         if self.angular_velocity_scale < 0.0:
             self.get_logger().warn(
-                f'Invalid angular_velocity_scale={self.angular_velocity_scale}; using 1.0.')
-            self.angular_velocity_scale = 1.0
+                f'Invalid angular_velocity_scale={self.angular_velocity_scale}; using 0.3.')
+            self.angular_velocity_scale = 0.3
         if self.lateral_velocity_limit < 0.0:
             self.lateral_velocity_limit = 0.0
         if self.angular_velocity_limit < 0.0:
@@ -756,6 +758,9 @@ class NavigationPolicyNode(Node):
         self.last_action = self._reset_last_action()
         self.prev_cmd = np.zeros(3)  # For low-pass filtering
         self.is_abort_goal = False
+        # Terminal point of the task currently tracked by the global-path
+        # callback. Used to tell a new task from a same-task path replan.
+        self._task_goal_xy = None
 
         # VLN base-frame goal stream state
         self.goal_is_relative = False   # True while following base-frame (VLN) goals
@@ -1357,9 +1362,10 @@ class NavigationPolicyNode(Node):
         self.heading_align_frame_id = None
         self.goal_has_heading = False
         self.path_tracker.clear()
+        self._task_goal_xy = None
         self.target_pos_w = None
         self.target_yaw_w = None
-        self.last_action = self._reset_last_action()
+        self._reset_policy_state('terminal goal reached')
         if hasattr(self, 'slope_gate'):
             self.slope_gate.reset()
         self.set_state(NavState.GOAL_REACHED, reason=reason)
@@ -1632,6 +1638,8 @@ class NavigationPolicyNode(Node):
         if not path_msg.poses or len(path_msg.poses) == 0:
             self._stop_robot()
             self.path_tracker.clear()
+            self._task_goal_xy = None
+            self._reset_policy_state('path cleared (task cancelled)')
             self.set_state(NavState.IDLE, reason="Empty Path received (Task Cancelled)")
             self.get_logger().warn('Received empty Path segment: task cancelled, state set to IDLE.')
             return
@@ -1700,7 +1708,21 @@ class NavigationPolicyNode(Node):
                     '\033[0m'
                 )
 
-        # 4) Load path into tracker and reset blocked detector
+        # 4) Load path into tracker and reset blocked detector.
+        #    A new task is a fresh policy episode: reset the LSTM hidden state,
+        #    last action and low-pass filter so memory from a previous route,
+        #    failed/repositioned attempt or long pause cannot bias this task.
+        #    A replanned path whose terminal stays the same belongs to the
+        #    current task; keep the recurrent state there.
+        new_goal_xy = np.asarray(pts[-1][:2], dtype=np.float64)
+        had_active_path = bool(self.path_tracker.has_path())
+        prev_goal_xy = getattr(self, '_task_goal_xy', None)
+        switch_dist = float(getattr(constants, 'TASK_GOAL_SWITCH_DIST', 0.5))
+        is_new_task = (
+            not had_active_path
+            or prev_goal_xy is None
+            or float(np.linalg.norm(new_goal_xy - np.asarray(prev_goal_xy, dtype=np.float64)[:2])) > switch_dist
+        )
         self.goal_reached_latched = False
         self.is_aligning_heading = False
         self.heading_align_target_yaw = None
@@ -1709,8 +1731,16 @@ class NavigationPolicyNode(Node):
         self.heading_align_stable_count = 0
         self.heading_align_frame_id = None
         self.goal_has_heading = False
+        self._task_goal_xy = new_goal_xy.tolist()
         self.path_tracker.set_path(pts, terminal_yaw=terminal_yaw, frame_id=frame_id if frame_id else 'map')
         self.blocked_detector.reset(self.robot_odom_time, progress_s=0.0)
+        if is_new_task:
+            self._reset_policy_state(
+                f"new global task, terminal=[{new_goal_xy[0]:.2f}, {new_goal_xy[1]:.2f}]")
+        else:
+            self.get_logger().info(
+                '[Path] Path replanned within the current task; policy state kept.'
+            )
 
         # 5) State transition to RUNNING.
         #    An explicit /mission/control pause (STOPPED) keeps the path
@@ -2852,6 +2882,35 @@ class NavigationPolicyNode(Node):
         """
         self.prev_cmd = np.zeros(3)
         return [0.0, 0.0, 0.0]
+
+    def _reset_policy_state(self, reason: str = ""):
+        """Reset per-task policy state: LSTM memory, last action, low-pass filter.
+
+        A new global-path task must start from a clean policy episode. Carrying
+        the LSTM hidden/cell state across tasks keeps residual lateral/yaw bias
+        from whatever the policy was doing before (previous route, failed run,
+        manual repositioning). Mirrors the path-aware controller's per-segment
+        reset. Safe to call on lightweight test doubles without a model.
+        """
+        model = getattr(self, 'model', None)
+        if model is not None and hasattr(model, 'reset_hidden_state'):
+            try:
+                model.reset_hidden_state()
+            except Exception:
+                pass
+        self.is_reset_hidden_state = True
+        try:
+            self.last_action = self._reset_last_action()
+        except Exception:
+            self.last_action = [0.0, 0.0, 0.0]
+            self.prev_cmd = np.zeros(3)
+        if reason and hasattr(self, 'get_logger'):
+            try:
+                self.get_logger().info(
+                    '\033[92m' + f'[PolicyState] Reset hidden state/last action/filter: {reason}' + '\033[0m'
+                )
+            except Exception:
+                pass
 
     def _reset_joystick(self):
         """Reset joystick control deltas to zero."""

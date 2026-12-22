@@ -37,10 +37,10 @@ rl_nav_controller:
     # 后退速度限幅（正值幅值，m/s；0.1 表示 vx >= -0.1 m/s；0 关闭）。
     # 与单点模式共用同一参数名与默认值；深度相机看不到身后/身侧，
     # 后退是盲动，限速以减轻狭窄空间盲退碰墙。
-    # 输出整形（与单点模式同一套参数语义；全局默认保持历史行为 0.6 / 1.0 / 限幅关闭）
-    # 如需单点 B6 的“减小横移与旋转”：lateral_velocity_scale: 0.2, angular_velocity_scale: 0.3
-    lateral_velocity_scale: 0.6
+    # 输出整形（与单点模式同一套参数语义；全局默认采用实测最优 B6：0.2 / 0.3 / 限幅关闭）
+    # 历史全局行为（0.6 / 1.0）会放大策略在 Go2W 深度上的横向/右转偏置，仅在需要复现时显式覆盖
+    lateral_velocity_scale: 0.2
     lateral_velocity_limit: 0.0
-    angular_velocity_scale: 1.0
+    angular_velocity_scale: 0.3
     angular_velocity_limit: 0.0
     backward_velocity_limit: 0.1

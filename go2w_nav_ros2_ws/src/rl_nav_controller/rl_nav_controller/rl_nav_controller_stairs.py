@@ -209,9 +209,10 @@ class StairsNavigationPolicyNode(NavigationPolicyNode):
         self.heading_align_entry_pos = None
         self.heading_align_entry_yaw = None
         self.path_tracker.clear()
+        self._task_goal_xy = None
         self.target_pos_w = None
         self.target_yaw_w = None
-        self.last_action = self._reset_last_action()
+        self._reset_policy_state('terminal goal reached')
         if hasattr(self, 'slope_gate'):
             self.slope_gate.reset()
         self.set_state(NavState.GOAL_REACHED, reason=reason)

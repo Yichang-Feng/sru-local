@@ -95,6 +95,7 @@ GRAVITY = 9.81
 
 # Terminal Goal Arrival & Heading Alignment Defaults
 SEGMENT_ARRIVE_THRESHOLD = 0.45  # meters (segment arrival radius; ROS param wins over --arrive-threshold)
+TASK_GOAL_SWITCH_DIST = 0.5  # meters; new terminal farther than this => new global task (reset policy state)
 DEFAULT_ENABLE_TERMINAL_HEADING_ALIGN = True
 DEFAULT_TERMINAL_HEADING_TOL = 0.26  # ~15 degrees in radians
 DEFAULT_TERMINAL_HEADING_KP = 1.2
