@@ -48,7 +48,7 @@ SRU_BUILD_WS=$HOME/sru-local ./sru_ws/start_global_sru.sh
 如果该工作空间里还没有 `rl_nav_controller` 的安装产物，会自动执行
 `colcon build --packages-select rl_nav_controller --symlink-install`。
 强制重编：`SRU_BUILD=1 SRU_BUILD_WS=$HOME/sru-local ./sru_ws/start_global_sru.sh`。
-常用覆盖参数：`depth_topic:=...`、`report_failure:=true`、`backward_velocity_limit:=0.1`。
+常用覆盖参数：`depth_topic:=...`、`report_failure:=true`、`backward_velocity_limit:=0.1`、`lateral_velocity_scale:=0.2`、`angular_velocity_scale:=0.3`、`lateral_velocity_limit:=0.0`、`angular_velocity_limit:=0.0`、`odom_twist_frame:=world`（仅在旧版 Super-LIO 发布 world 系 twist 时使用）。
 
 ### 默认参数（按默认编译部署即为当前实测最佳组合）
 
@@ -67,9 +67,12 @@ SRU_BUILD_WS=$HOME/sru-local ./sru_ws/start_global_sru.sh
 | `terminal_align_enter_dist` / `terminal_align_abort_dist` / `terminal_align_lever_arm` | 0.50 / 0.60 / 0.55 m |
 | `terminal_heading_tol` | 0.26 rad |
 | `min_depth` / `max_depth` | 0.15 m / 10.0 m |
+| `odom_twist_frame` | `base`（Super-LIO twist 为 child/base 系，直接透传） |
 | `door_speed_boost` | 0.0 |
 | `report_failure` | `true` |
 | `backward_velocity_limit` | 0.1 m/s |
+| `lateral_velocity_scale` / `angular_velocity_scale` | 0.6 / 1.0（全局历史行为；B6 为 0.2 / 0.3） |
+| `lateral_velocity_limit` / `angular_velocity_limit` | 0.0 / 0.0（关闭） |
 | `depth_topic` | `/camera/camera/depth/image_rect_raw`（自动兼容 `/camera/depth/image_rect_raw`） |
 
 深度话题兼容：`rl_nav_controller`（单点）、`rl_nav_controller_adaptive`、`rl_nav_controller_stairs`（全局）
@@ -257,8 +260,8 @@ ros2 launch rl_nav_controller sru_local.launch.py
 - 相对点距离（或机器狗到已锁存目标的当前距离）小于 `near_goal_align_radius`（默认 0.15 m）时不再运行策略跟随，只做**原地朝向对齐**（线速度为 0，不位移）：目标方向优先取消息里的相对朝向，否则取“指向该点的方向”；超过 `near_goal_align_exit_radius`（默认 0.20 m）才恢复策略跟随。一次性下发的较远目标（例如 1 m）在接近到 0.15 m 内也会自动切换，不需要再发新点。对齐收敛后进入保持状态，**不再按偏航误差反复纠偏**，因此可以用摇杆手动转身；只有收到明显不同的目标朝向（超过 `near_goal_align_update_deadband`）才会重新触发对齐。`near_goal_align_*` 参数支持 `ros2 param set` 在线调整；在线只改进入半径时，退出半径会自动收紧到不超过“进入半径 + 0.10 m”（除非同一次设置里显式给了退出半径），避免缩小阈值后旧的对齐状态仍按旧退出半径保持。该行为对 base 相对点生效，建议与 `goal_arrive_mode=external` 搭配，`internal` 模式可设 `near_goal_align_enable:=false` 保持原来的 0.10 m 位置到点逻辑。
 - 启动/加速时对策略输出的线速度做**软启动加速度限幅**（默认纵向 1.0 m/s²、横向 0.6 m/s²）：从原地转或停车状态恢复前进会平滑加速；减速、反向和刹停不经过限幅，仍然立即执行。参数 `soft_start_*` 支持 `ros2 param set` 在线调整。
 - 新的相对目标会覆盖上一目标，并按收到该消息时的机器人位姿重新锁定世界目标。
-- 单点模式的 S 形/蛇形归因与数据记录：`./sru_ws/start_local_sru.sh --record --debug-trace` 会同时记录两路里程计、IMU、原始目标、策略每步输入输出与深度图；离线用 `python3 sru_ws/tools/analyze_sru_run.py <会话目录>` 分析。参数 `odom_twist_frame`（`world|base`）用于兼容不同 Super-LIO 版本；2026-12-10 在本机实测 `/lio/robo/odom` twist 为 world 系，默认 `world` 正确（`base` 为错误条件）；详见 `sru_ws/tools/README.md`。
-- 策略输出整形参数（在线可调；**单点默认采用 B6**）：`lateral_velocity_scale`（默认 0.2，乘在策略 `vy` 上）、`lateral_velocity_limit`（默认 0 关闭，低通/软启动后对 `|vy|` 限幅 m/s）、`angular_velocity_scale`（默认 0.3，低通前等比缩放策略 `wz`）、`angular_velocity_limit`（默认 0 关闭，对 `|wz|` 限幅 rad/s）、`backward_velocity_limit`（默认 0.1，正值幅值 m/s，低通/软启动后将后退速度钳制为 `vx ≥ -0.1 m/s`，前向不限；0 关闭。深度相机看不到身后/身侧，后退是盲动，限速用于减轻狭窄空间盲退碰墙）。2026-12-14 实机 3 m 正前方 A/B（B6 相对历史默认 0.6/1.0）：横向 RMS 0.185→0.108 m（−42%）、机器人航向摆幅 38.8→22.8°（−41%）、实际 `wz` RMS 27.1→13.1°/s（−52%）、峰值 53.3→24.8°/s（−53%）、偏航角加速度 140→75°/s²（−46%），到达时间 3.50→3.79 s（+0.3 s）；绕障仍可完成但转向变慢。复现历史行为请显式传 `--lateral-velocity-scale 0.6 --angular-velocity-scale 1.0`。各轮 A/B 记录与 B3 备选见 `sru_ws/tools/TEST_PLAN_S_WAVE.md`。
+- 单点模式的 S 形/蛇形归因与数据记录：`./sru_ws/start_local_sru.sh --record --debug-trace` 会同时记录两路里程计、IMU、原始目标、策略每步输入输出与深度图；离线用 `python3 sru_ws/tools/analyze_sru_run.py <会话目录>` 分析。参数 `odom_twist_frame`（`world|base`）用于兼容不同 Super-LIO 版本；**单点与全局模式现默认 `base`**：2026-12-21 实机录包运动学验证表明 `/lio/robo/odom` 的 twist 为 child/base 系（`R(yaw)·twist` 与位置导数相关 0.92–0.96），此前"world 系"的结论来自车头 yaw 基本为 0 的直行测试（两种解释不可区分）。若按 `world` 处理会多旋转一次 `R(yaw)⁻¹`，机器人转向 150°+ 时速度观测被时变旋转，策略会陷入持续饱和转向的原地绕圈极限环（全局模式 2026-12-21 两次录包 R182505/R182831 即此问题，修复后复测见 `rl_nav_controller_adaptive.py` 的 `odom_twist_frame`）；旧版 Super-LIO 若确实发布 world 系 twist，可显式传 `odom_twist_frame:=world` 回退。详见 `sru_ws/tools/README.md`。
+- 策略输出整形参数（在线可调；**单点默认采用 B6**，全局模式同样支持并在 `sru_global.launch.py` / `config/global.yaml` 暴露，默认保持全局历史行为 `lateral_velocity_scale=0.6`、`angular_velocity_scale=1.0`、两个 limit 关闭；要对齐 B6 传 `lateral_velocity_scale:=0.2 angular_velocity_scale:=0.3`，也可以运行中用 `ros2 param set /rl_nav_controller <参数> <值>` 修改）：`lateral_velocity_scale`（默认 0.2，乘在策略 `vy` 上）、`lateral_velocity_limit`（默认 0 关闭，低通/软启动后对 `|vy|` 限幅 m/s）、`angular_velocity_scale`（默认 0.3，低通前等比缩放策略 `wz`）、`angular_velocity_limit`（默认 0 关闭，对 `|wz|` 限幅 rad/s）、`backward_velocity_limit`（默认 0.1，正值幅值 m/s，低通/软启动后将后退速度钳制为 `vx ≥ -0.1 m/s`，前向不限；0 关闭。深度相机看不到身后/身侧，后退是盲动，限速用于减轻狭窄空间盲退碰墙）。2026-12-14 实机 3 m 正前方 A/B（B6 相对历史默认 0.6/1.0）：横向 RMS 0.185→0.108 m（−42%）、机器人航向摆幅 38.8→22.8°（−41%）、实际 `wz` RMS 27.1→13.1°/s（−52%）、峰值 53.3→24.8°/s（−53%）、偏航角加速度 140→75°/s²（−46%），到达时间 3.50→3.79 s（+0.3 s）；绕障仍可完成但转向变慢。复现历史行为请显式传 `--lateral-velocity-scale 0.6 --angular-velocity-scale 1.0`。各轮 A/B 记录与 B3 备选见 `sru_ws/tools/TEST_PLAN_S_WAVE.md`。
 - 手柄 B / `/motion_enabled=false` 是**底盘急停**：立即刹停，但导航状态保持 `running`（任务未中止）、路径/目标保留，且急停期间永不判 `failed`；只有 `/mission/control=pause` 才进入 `stopped`。手柄 A 清除急停并重新开始 4.0 s 停滞计时，此后 4.0s 无位移才上报一次 `failed`（单发，`msgs` 带失败原因），随后自动回落 `idle` 并清空当前任务；`/mission/control=resume` 恢复 `stopped`。
 
 单点目标示例：

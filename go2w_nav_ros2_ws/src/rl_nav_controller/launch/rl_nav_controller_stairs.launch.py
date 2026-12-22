@@ -65,6 +65,7 @@ def generate_launch_description():
         arg('start_navi_topic', '/startNavi', '底盘安全总闸话题'),
         arg('motion_enable_topic', '/motion_enabled', '手柄 A/B 运动门话题'),
         arg('odom_topic', '/lio/robo/odom', '里程计话题'),
+        arg('odom_twist_frame', 'base', '里程计 twist 坐标系: base (child 系，Super-LIO 实际) | world (旧行为)'),
         arg('auto_unlock_bridge', 'true', '首次收到里程计后自动打开底盘门'),
         arg('path_frame_id', '', '路径坐标系，空=自动匹配'),
         arg('lookahead_distance', '2.0', '固定前瞻距离 (m)'),
@@ -111,6 +112,11 @@ def generate_launch_description():
         arg('terminal_align_enter_dist', '0.50', '允许进入转身的距离 (m)'),
         arg('terminal_align_abort_dist', '0.60', '放弃转身的距离 (m)'),
         arg('terminal_align_lever_arm', '0.55', '原地旋转杠杆臂 (m)'),
+        arg('backward_velocity_limit', '0.1', '策略后退速度限幅 (m/s, 0 关闭)'),
+        arg('lateral_velocity_scale', '0.6', '策略横向速度 vy 缩放 (全局历史默认 0.6; B6 为 0.2)'),
+        arg('lateral_velocity_limit', '0.0', '策略横向速度 |vy| 限幅 (m/s, 0 关闭)'),
+        arg('angular_velocity_scale', '1.0', '策略角速度 wz 缩放 (全局历史默认 1.0; B6 为 0.3)'),
+        arg('angular_velocity_limit', '0.0', '策略角速度 |wz| 限幅 (rad/s, 0 关闭)'),
     ]
 
     parameters = {
@@ -123,6 +129,7 @@ def generate_launch_description():
         'start_navi_topic': LaunchConfiguration('start_navi_topic'),
         'motion_enable_topic': LaunchConfiguration('motion_enable_topic'),
         'odom_topic': LaunchConfiguration('odom_topic'),
+        'odom_twist_frame': LaunchConfiguration('odom_twist_frame'),
         'auto_unlock_bridge': _bool('auto_unlock_bridge'),
         'path_frame_id': LaunchConfiguration('path_frame_id'),
         'lookahead_distance': _float('lookahead_distance'),
@@ -165,6 +172,11 @@ def generate_launch_description():
         'terminal_align_enter_dist': _float('terminal_align_enter_dist'),
         'terminal_align_abort_dist': _float('terminal_align_abort_dist'),
         'terminal_align_lever_arm': _float('terminal_align_lever_arm'),
+        'backward_velocity_limit': _float('backward_velocity_limit'),
+        'lateral_velocity_scale': _float('lateral_velocity_scale'),
+        'lateral_velocity_limit': _float('lateral_velocity_limit'),
+        'angular_velocity_scale': _float('angular_velocity_scale'),
+        'angular_velocity_limit': _float('angular_velocity_limit'),
     }
 
     stairs_node = Node(

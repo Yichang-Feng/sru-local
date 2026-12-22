@@ -106,6 +106,9 @@ def generate_launch_description():
     odom_topic_arg = DeclareLaunchArgument(
         'odom_topic', default_value='/lio/robo/odom',
         description='里程计话题（Super-LIO，frame_id=world）')
+    odom_twist_frame_arg = DeclareLaunchArgument(
+        'odom_twist_frame', default_value='base',
+        description='里程计 twist 坐标系：base=ROS child 系（Super-LIO 实际发布 base 轴，直接透传）| world=旧行为（额外旋转一次）')
     depth_topic_arg = DeclareLaunchArgument(
         'depth_topic', default_value='/camera/camera/depth/image_rect_raw',
         description='深度图话题（RealSense D435i rectified；ZED 可覆盖为 /zed/zed_node/depth/depth_registered）')
@@ -164,6 +167,18 @@ def generate_launch_description():
     backward_velocity_limit_arg = DeclareLaunchArgument(
         'backward_velocity_limit', default_value='0.1',
         description='策略输出后退速度限幅（正值幅值，m/s；默认 0.1 即 vx >= -0.1 m/s，0 关闭）')
+    lateral_velocity_scale_arg = DeclareLaunchArgument(
+        'lateral_velocity_scale', default_value='0.6',
+        description='策略横向速度 vy 缩放系数（默认 0.6=全局历史行为；单点 B6 为 0.2）')
+    lateral_velocity_limit_arg = DeclareLaunchArgument(
+        'lateral_velocity_limit', default_value='0.0',
+        description='策略横向速度 |vy| 限幅（m/s；低通后生效，0 关闭）')
+    angular_velocity_scale_arg = DeclareLaunchArgument(
+        'angular_velocity_scale', default_value='1.0',
+        description='策略角速度 wz 缩放系数（默认 1.0=全局历史行为；单点 B6 为 0.3）')
+    angular_velocity_limit_arg = DeclareLaunchArgument(
+        'angular_velocity_limit', default_value='0.0',
+        description='策略角速度 |wz| 限幅（rad/s；低通后生效，0 关闭）')
 
     global_node = Node(
         package='rl_nav_controller',
@@ -184,6 +199,7 @@ def generate_launch_description():
             'start_navi_topic': LaunchConfiguration('start_navi_topic'),
             'motion_enable_topic': LaunchConfiguration('motion_enable_topic'),
             'odom_topic': LaunchConfiguration('odom_topic'),
+            'odom_twist_frame': LaunchConfiguration('odom_twist_frame'),
             'depth_topic': LaunchConfiguration('depth_topic'),
             'min_depth': PythonExpression(["float('", LaunchConfiguration('min_depth'), "')"]),
             'startup_depth_timeout': PythonExpression(
@@ -219,6 +235,14 @@ def generate_launch_description():
                 ["float('", LaunchConfiguration('terminal_align_enter_dist'), "')"]),
             'backward_velocity_limit': PythonExpression(
                 ["float('", LaunchConfiguration('backward_velocity_limit'), "')"]),
+            'lateral_velocity_scale': PythonExpression(
+                ["float('", LaunchConfiguration('lateral_velocity_scale'), "')"]),
+            'lateral_velocity_limit': PythonExpression(
+                ["float('", LaunchConfiguration('lateral_velocity_limit'), "')"]),
+            'angular_velocity_scale': PythonExpression(
+                ["float('", LaunchConfiguration('angular_velocity_scale'), "')"]),
+            'angular_velocity_limit': PythonExpression(
+                ["float('", LaunchConfiguration('angular_velocity_limit'), "')"]),
         }],
         remappings=[
             ('/path_manager/path_manager_ros/nav_vel', LaunchConfiguration('cmd_vel_topic')),
@@ -245,6 +269,7 @@ def generate_launch_description():
         start_navi_topic_arg,
         motion_enable_topic_arg,
         odom_topic_arg,
+        odom_twist_frame_arg,
         depth_topic_arg,
         enable_camera_arg,
         camera_config_arg,
@@ -269,6 +294,10 @@ def generate_launch_description():
         terminal_align_enter_dist_arg,
         door_speed_boost_arg,
         backward_velocity_limit_arg,
+        lateral_velocity_scale_arg,
+        lateral_velocity_limit_arg,
+        angular_velocity_scale_arg,
+        angular_velocity_limit_arg,
         # RealSense starts first; the SRU controller starts after camera_startup_delay
         # (skipped when enable_camera:=false) so startup health checks see depth frames.
         TimerAction(

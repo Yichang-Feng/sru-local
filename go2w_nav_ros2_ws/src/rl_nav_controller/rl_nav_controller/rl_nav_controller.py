@@ -430,7 +430,7 @@ class NavigationPolicyNode(Node):
         #   world = historical behaviour: treat the twist as world-frame and
         #           rotate it into base with the current orientation (double
         #           rotation when the publisher already sends base axes)
-        self.declare_parameter('odom_twist_frame', 'world')  # world | base
+        self.declare_parameter('odom_twist_frame', 'base')  # world | base
         # Publish a compact JSON trace of every policy step (inputs, raw action,
         # filtered command) for offline attribution; see sru_ws/tools/.
         self.declare_parameter('debug_policy_trace', False)
@@ -533,8 +533,8 @@ class NavigationPolicyNode(Node):
         self.odom_twist_frame = str(self.get_parameter('odom_twist_frame').value).strip().lower()
         if self.odom_twist_frame not in ('world', 'base'):
             self.get_logger().warn(
-                f"Unknown odom_twist_frame '{self.odom_twist_frame}', falling back to 'world'.")
-            self.odom_twist_frame = 'world'
+                f"Unknown odom_twist_frame '{self.odom_twist_frame}', falling back to 'base'.")
+            self.odom_twist_frame = 'base'
         self.debug_policy_trace = bool(self.get_parameter('debug_policy_trace').value)
         self.debug_policy_trace_topic = str(
             self.get_parameter('debug_policy_trace_topic').value).strip() or '/sru/debug/policy_step'

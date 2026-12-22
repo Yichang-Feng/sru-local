@@ -726,8 +726,8 @@ class StairsNavigationPolicyNode(NavigationPolicyNode):
         twist = Twist()
         model_cmd = np.array([
             cmd[0].item() * self.cmd_vel_ratio,
-            cmd[1].item() * self.cmd_vel_ratio * constants.LATERAL_VELOCITY_SCALE,
-            cmd[2].item() * self.cmd_vel_ratio
+            cmd[1].item() * self.cmd_vel_ratio * self.lateral_velocity_scale,
+            cmd[2].item() * self.cmd_vel_ratio * self.angular_velocity_scale
         ])
 
         # Door speed boost only applies on flat-ground doors, NEVER on stairs!
@@ -750,6 +750,7 @@ class StairsNavigationPolicyNode(NavigationPolicyNode):
 
         filter_coef = np.array(constants.LOW_PASS_FILTER_COEF)
         filt_model = filter_coef * model_cmd + (1 - filter_coef) * self.prev_cmd
+        filt_model = self._apply_lateral_angular_limits(filt_model)
         filt_model = self._limit_backward_velocity(filt_model)
         twist.linear.x = float(filt_model[0]) + self.joy_linear_x
         twist.linear.y = float(filt_model[1]) + self.joy_linear_y
