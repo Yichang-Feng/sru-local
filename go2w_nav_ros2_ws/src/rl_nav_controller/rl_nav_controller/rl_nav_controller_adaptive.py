@@ -1070,8 +1070,17 @@ class NavigationPolicyNode(Node):
         stop can never be reported as FAILED. A re-opens the gate and restarts
         the 4.0 s stall window: only if the robot still makes no progress after
         A does the normal ``failed`` verdict apply.
+
+        While the gate is closed generate_cmd_vel() returns before calling the
+        policy, so LSTM hidden/cell, last_action and prev_cmd stay frozen at
+        their pre-B values. A fresh A resume therefore resets the policy state
+        (hidden to the same warm initial state used for a new task, action and
+        filter cleared) so stale forward history cannot drive the robot into a
+        wall before the policy processes the current depth image.
         """
         enabled = bool(msg.data)
+        was_motion_enabled = bool(getattr(self, 'chassis_motion_enabled', True))
+        resumed_from_stopped = self.state == NavState.STOPPED
         self.chassis_motion_enabled = enabled
         now = time.monotonic()
         # A duplicate is the same A press delivered twice (two bridges) or a
@@ -1152,6 +1161,14 @@ class NavigationPolicyNode(Node):
                     f'[MotionGate] Chassis motion enabled by remote A: pause latch cleared '
                     f'(state stays {self.state.value}).'
                 )
+
+        # Fresh A resume (B emergency stop or STOPPED pause). Resetting here is
+        # idempotent with the next predict(is_reset=True) cycle and keeps the
+        # policy hidden warm-up identical to a new global-path task.
+        if (not was_motion_enabled) or resumed_from_stopped:
+            self._reset_policy_state(
+                reason='chassis motion resumed by A after emergency stop/pause'
+            )
 
     def set_state(self, new_state: NavState, reason: str = "", error_msg: str = ""):
         """Transition navigation state and trigger immediate event-driven status dispatch."""
@@ -2954,7 +2971,10 @@ class NavigationPolicyNode(Node):
         the LSTM hidden/cell state across tasks keeps residual lateral/yaw bias
         from whatever the policy was doing before (previous route, failed run,
         manual repositioning). Mirrors the path-aware controller's per-segment
-        reset. Safe to call on lightweight test doubles without a model.
+        reset. Also called on a fresh A resume after B emergency-stop/pause so
+        history frozen while the gate was closed cannot push the robot forward
+        into a nearby wall. Safe to call on lightweight test doubles without a
+        model.
         """
         model = getattr(self, 'model', None)
         if model is not None and hasattr(model, 'reset_hidden_state'):

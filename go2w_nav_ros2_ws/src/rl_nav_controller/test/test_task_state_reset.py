@@ -31,6 +31,7 @@ if PACKAGE_ROOT not in sys.path:
 
 from geometry_msgs.msg import PoseStamped  # noqa: E402
 from nav_msgs.msg import Path  # noqa: E402
+from std_msgs.msg import Bool  # noqa: E402
 
 from rl_nav_controller.rl_nav_controller_adaptive import (  # noqa: E402
     NavigationPolicyNode, NavState)
@@ -188,6 +189,62 @@ def test_finish_terminal_goal_resets_policy_state():
     h.send_path(points=((0.0, 0.0, 0.0), (3.0, 0.0, 0.0)))
     h.dirty()
     NavigationPolicyNode._finish_terminal_goal(h.node, reason='test')
+    assert h.node.model.reset_calls == 1
+    assert h.node.is_reset_hidden_state is True
+    assert h.node.last_action == pytest.approx([0.0, 0.0, 0.0])
+    assert h.node.prev_cmd == pytest.approx(np.zeros(3))
+
+
+def test_a_resume_after_b_resets_policy_state_and_clears_history():
+    """B freezes policy state; a fresh A resume must warm hidden and clear history."""
+    h = _Node()
+    h.send_path(points=((0.0, 0.0, 0.0), (3.0, 0.0, 0.0)))
+    h.node.state = NavState.RUNNING
+    h.node.chassis_motion_enabled = True
+    h.dirty()
+
+    NavigationPolicyNode.motion_enable_callback(h.node, Bool(data=False))
+    assert h.node.chassis_motion_enabled is False
+    # B itself brakes but does not reset policy state.
+    assert h.node.model.reset_calls == 0
+    assert h.node.last_action == pytest.approx([1.2, -0.4, 0.2])
+    assert h.node.prev_cmd == pytest.approx(np.array([0.8, -0.2, 0.1]))
+
+    NavigationPolicyNode.motion_enable_callback(h.node, Bool(data=True))
+    assert h.node.chassis_motion_enabled is True
+    assert h.node.model.reset_calls == 1
+    assert h.node.is_reset_hidden_state is True
+    assert h.node.last_action == pytest.approx([0.0, 0.0, 0.0])
+    assert h.node.prev_cmd == pytest.approx(np.zeros(3))
+
+
+def test_duplicate_a_while_running_does_not_reset_policy_state():
+    import time
+    h = _Node()
+    h.send_path(points=((0.0, 0.0, 0.0), (3.0, 0.0, 0.0)))
+    h.node.state = NavState.RUNNING
+    h.node.chassis_motion_enabled = True
+    h.node.user_pause_latched = False
+    h.node._last_motion_enable_true_time = time.monotonic()
+    h.dirty()
+
+    NavigationPolicyNode.motion_enable_callback(h.node, Bool(data=True))
+    assert h.node.model.reset_calls == 0
+    assert h.node.is_reset_hidden_state is False
+    assert h.node.last_action == pytest.approx([1.2, -0.4, 0.2])
+    assert h.node.prev_cmd == pytest.approx(np.array([0.8, -0.2, 0.1]))
+
+
+def test_a_resume_from_stopped_pause_resets_policy_state():
+    h = _Node()
+    h.send_path(points=((0.0, 0.0, 0.0), (3.0, 0.0, 0.0)))
+    h.node.state = NavState.STOPPED
+    h.node.chassis_motion_enabled = True
+    h.node.user_pause_latched = True
+    h.dirty()
+
+    NavigationPolicyNode.motion_enable_callback(h.node, Bool(data=True))
+    assert h.node.state == NavState.RUNNING
     assert h.node.model.reset_calls == 1
     assert h.node.is_reset_hidden_state is True
     assert h.node.last_action == pytest.approx([0.0, 0.0, 0.0])
