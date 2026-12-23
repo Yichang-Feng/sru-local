@@ -1,48 +1,47 @@
-"""Path observation encoder for the B2W path-aware navigation policy (deployment side).
+"""Path observation encoder for the Go2W path-aware v1.6 local-only navigation policy.
 
 Pure NumPy: no ROS, no torch, no Isaac Sim. Copy this file next to a ROS 2 node and it works.
 It reproduces, element for element, the path-derived observation terms the policy was trained
-on:
+on (2026-12-18 contract, actor-local-only layout, `GO2W_ACTOR_LOCAL_ONLY=1`):
 
-    policy obs = [proprio 16 | path 80 | depth 2560]           (total 2656)
-    path 80    = [global 15 points x 4 | local 5 points x 4]
+    policy obs = [proprio 12 | target_path_local 24 | depth 2560]   (total 2596)
+    proprio 12 = [base_lin_vel 3 | base_ang_vel 3 | projected_gravity 3 | last_action 3]
+    target_path_local 24 = 6 local points at 0.4/0.8/1.2/2.0/3.0/4.5 m from `s_track`
+                           (base frame, unit xyz + raw log(d + 1))
 
-    target_position       4    goal in base frame: unit direction (xyz), log(d + 1)
-    target_path          60    the whole route, 15 equal-arc-length points, base frame
-    target_path_local    20    the next 2 m from `s_track`, 5 points, raw log(d + 1)
-
-`distance_to_path` (the base's 3D offset from the polyline) is **not** an observation: the policy
-stopped consuming it on 2026-12-07, because on the robot it is only as good as the map<->odom
-alignment. `PathStep.distance_to_path` is still computed and exposed as a diagnostic.
+The actor has **no target_position** and **no global 15-point path** (both were removed from the
+actor observation on 2026-12-18); the critic keeps them during training only. `distance_to_path`
+is likewise not an observation; `PathStep.distance_to_path` is still computed as a diagnostic.
 
 The authority for every number here is the simulation code (do not change one side alone):
 
     sru-navigation-sim/isaaclab_nav_task/navigation/mdp/navigation/path_generator.py
-        `MultiPath.update`            -- world -> base transform, global-point encoding
-        `MultiPath._v2_path_metrics`  -- projection, `s_glob`, the `s_track` ratchet
-        `MultiPath.get_path_local`    -- the 2 m / 5 point near-field window and its encoding
-        `GlobalPath.resample_path`    -- equal-arc-length resampling
+        `MultiPath._v2_path_metrics`  -- horizontal-xy projection, `s_glob`, the `s_track` ratchet
+        `MultiPath.get_path_local`    -- the local window and its encoding
+        `GlobalPath.resample_path_preserving_vertices` -- corner-preserving 15/64 resampling
         `GlobalPath.build_dense_path` -- the 64-point dense path
-    sru-navigation-sim/isaaclab_nav_task/navigation/mdp/navigation/goal_commands.py
-        `RobotNavigationGoalCommand._update_command` -- the goal vector
-    docs/specs/architecture.md sections 4.6 and 5
+    sru-navigation-sim/isaaclab_nav_task/navigation/config/path_aware.py
+        `ACTOR_LOCAL_DISTANCES_M`     -- (0.4, 0.8, 1.2, 2.0, 3.0, 4.5)
+    docs/specs/architecture.md sections 4.6 and 5.4
 
 Conventions that are easy to get wrong:
 
 * Frames: everything path-related is expressed in the **base_link** frame -- not `base_footprint`.
   The transform uses the full 3D orientation (roll and pitch included), not yaw only.
-* Height: in training the path lies ``z = terrain surface + 0.5 m`` and the goal
-  ``z = terrain surface + U(0.2, 0.8)``. Feed the planner path in world metres with the same
-  offset (``build_path`` adds ``Z_OFFSET_M``; pass the goal at +0.5 m).
-* Normalisation: the **global** 15 points are ``[dx, dy, dz, log(d + 1) / max_row log(d + 1)]``,
-  normalised by the largest value in that row (the farthest point), not min-max. The **local**
-  v1.6 block keeps the raw ``log(d + 1)``: those points double as the image attention's near
-  query, and the query shares ``info_proj`` with the goal command, whose distance slot is raw.
-* The dense path is built by resampling the **15-point coarse path**, not the raw planner
-  polyline. `build_path` does exactly that; corner-cutting is part of the trained geometry.
+* Height: in training the path lies ``z = terrain surface + 0.5 m``. Feed the planner path in
+  world metres with the same offset (``build_path`` adds ``Z_OFFSET_M``; the node passes the
+  remaining delta after the planner's own lift).
+* Normalisation: the local block keeps the raw ``log(d + 1)`` (the points double as the image
+  attention's near/far query tokens, which share the raw goal-command distance slot layout).
+* The dense path is built by resampling the **15-point coarse path** with the corner-preserving
+  vertex resampler (same as training since 2026-12-18), not by arc-length resampling the raw
+  planner polyline and not by cutting corners. The deployment planner has no PRM, so when more
+  than 15 vertices arrive the least-deviating ones are dropped without a passability check.
 * ``s_track`` is a metre-based tracker that follows the projection at no more than
-  ``SYNC_RATE`` m per control step (5 Hz). The step order matters: update ``s_track`` first,
-  then encode the local window from the updated value (same as `ManagerBasedRLEnv.step`).
+  ``SYNC_RATE`` m per control step (5 Hz). Projection and `distance_to_path` are computed on
+  horizontal body-frame xy while arc length stays 3D (training since 2026-12-18). The step order
+  matters: update ``s_track`` first, then encode the local window from the updated value (same as
+  `ManagerBasedRLEnv.step`).
 * The simulation's "jump over an infeasible segment" exception in the ratchet exists for the
   training categories whose path is deliberately blocked. The deployment contract is "every
   planned segment is optimal and passable", so it is intentionally not reproduced here.
@@ -59,6 +58,7 @@ __all__ = [
     "NUM_COARSE_POINTS",
     "NUM_DENSE_POINTS",
     "NUM_LOCAL_POINTS",
+    "LOCAL_DISTANCES_M",
     "LOCAL_HORIZON_M",
     "LOCAL_INCLUDE_START",
     "LOCAL_RAW_LOG_DISTANCE",
@@ -76,6 +76,7 @@ __all__ = [
     "PathObsBuilder",
     "world_to_base",
     "resample_polyline",
+    "resample_preserving_vertices",
     "cumulative_length",
     "build_path",
     "project_to_path",
@@ -88,14 +89,14 @@ __all__ = [
 ]
 
 # --- dimensions (must match navigation_env_cfg.py / rsl_rl_cfg.py) -----------------------------
-NUM_COARSE_POINTS = 15  # global path waypoints
+NUM_COARSE_POINTS = 15  # dense-path geometry denominator (actor does not observe it)
 NUM_DENSE_POINTS = 64
-LOCAL_HORIZON_M = 2.0  # v1.6: the local block is the near-field 2 m window
-NUM_LOCAL_POINTS = 5
+LOCAL_DISTANCES_M = (0.4, 0.8, 1.2, 2.0, 3.0, 4.5)  # ACTOR_LOCAL_DISTANCES_M
+LOCAL_HORIZON_M = max(LOCAL_DISTANCES_M)  # 4.5 m
+NUM_LOCAL_POINTS = len(LOCAL_DISTANCES_M)  # 6
 LOCAL_INCLUDE_START = False
-"""v1.6 samples ``(i+1) * horizon / N`` = 0.4, 0.8, 1.2, 1.6, 2.0 m from ``s_track``."""
 LOCAL_RAW_LOG_DISTANCE = True
-"""v1.6 keeps ``log(1 + d)`` in the local block instead of normalising it by the row's max."""
+"""The local block keeps raw ``log(1 + d)`` instead of normalising by the row's max."""
 Z_OFFSET_M = 0.5
 
 # --- progress tracker ---------------------------------------------------------------------------
@@ -103,12 +104,12 @@ SYNC_RATE = 1.0
 """Max distance (m) `s_track` may follow the projection in one control step (5 Hz)."""
 
 PATH_FEATURES_PER_POINT = 4
-GLOBAL_PATH_DIM = NUM_COARSE_POINTS * PATH_FEATURES_PER_POINT  # 60
-LOCAL_PATH_DIM = NUM_LOCAL_POINTS * PATH_FEATURES_PER_POINT  # 20
-PATH_DIM = GLOBAL_PATH_DIM + LOCAL_PATH_DIM  # 80
-PROPRIO_DIM = 16  # 3 lin vel + 3 ang vel + 3 gravity + 3 last action + 4 goal
+GLOBAL_PATH_DIM = NUM_COARSE_POINTS * PATH_FEATURES_PER_POINT  # 60 (diagnostic only; critic/legacy)
+LOCAL_PATH_DIM = NUM_LOCAL_POINTS * PATH_FEATURES_PER_POINT  # 24
+PATH_DIM = LOCAL_PATH_DIM  # 24 -- the actor observation no longer carries the global path
+PROPRIO_DIM = 12  # 3 lin vel + 3 ang vel + 3 gravity + 3 last action (no target_position)
 DEPTH_FEATURES = 64 * 5 * 8  # 2560 = VAE encoder output, flattened
-OBS_DIM = PROPRIO_DIM + PATH_DIM + DEPTH_FEATURES  # 2656
+OBS_DIM = PROPRIO_DIM + PATH_DIM + DEPTH_FEATURES  # 2596
 
 _EPS = 1e-9
 
@@ -197,6 +198,66 @@ def resample_polyline(points: np.ndarray, num_points: int) -> np.ndarray:
     return (1.0 - t) * p[idx0] + t * p[idx1]
 
 
+def resample_preserving_vertices(points: np.ndarray, num_points: int) -> np.ndarray:
+    """Resample a polyline to `num_points` while keeping its corner vertices.
+
+    Port of ``GlobalPath.resample_path_preserving_vertices`` (2026-12-18): consecutive duplicate
+    xy points are dropped, excess vertices are removed smallest-deviation first, and the remaining
+    segments are subdivided proportionally to their horizontal length. The deployment side has no
+    PRM free-space map, so it cannot check whether a vertex shortcut stays passable; it always
+    removes the smallest-deviation vertex when there are more than `num_points` vertices.
+    """
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    if int(num_points) < 2:
+        raise ValueError("num_points must be >= 2")
+    pts_list = [p[0]]
+    for point in p[1:]:
+        if np.linalg.norm(point[:2] - pts_list[-1][:2]) > _EPS:
+            pts_list.append(point)
+    pts = np.asarray(pts_list, dtype=np.float64)
+    if len(pts) == 1:
+        return np.repeat(pts, int(num_points), axis=0)
+    while len(pts) > int(num_points):
+        best_i = None
+        best_dev = None
+        for i in range(1, len(pts) - 1):
+            ab = pts[i + 1, :2] - pts[i - 1, :2]
+            l2 = float(ab @ ab)
+            if l2 < 1e-12:
+                dev = float(np.linalg.norm(pts[i, :2] - pts[i - 1, :2]))
+            else:
+                t = float(np.clip((pts[i, :2] - pts[i - 1, :2]) @ ab / l2, 0.0, 1.0))
+                dev = float(np.linalg.norm(pts[i, :2] - (pts[i - 1, :2] + t * ab)))
+            if best_dev is None or dev < best_dev:
+                best_dev = dev
+                best_i = i
+        if best_i is None:
+            return resample_polyline(pts, int(num_points))
+        pts = np.delete(pts, best_i, axis=0)
+    n_extra = int(num_points) - len(pts)
+    seg_len = np.linalg.norm(np.diff(pts[:, :2], axis=0), axis=-1)
+    counts = np.ones(len(seg_len), dtype=np.int64)
+    if n_extra > 0 and len(seg_len) > 0 and seg_len.sum() > 0:
+        add = n_extra * seg_len / seg_len.sum()
+        base = np.floor(add).astype(np.int64)
+        rem = int(n_extra - base.sum())
+        if rem > 0:
+            order = np.argsort(-(add - base))
+            base[order[:rem]] += 1
+        counts += base
+    out = [pts[0]]
+    for seg_i, n_sub in enumerate(counts.tolist()):
+        a = pts[seg_i]
+        b = pts[seg_i + 1]
+        for k in range(1, n_sub + 1):
+            t = k / float(n_sub)
+            out.append((1.0 - t) * a + t * b)
+    out = np.asarray(out, dtype=np.float64)
+    if out.shape[0] != int(num_points):
+        return resample_polyline(pts, int(num_points))
+    return out
+
+
 def _sanitize_path(points: np.ndarray) -> np.ndarray:
     """Validate a planner path and drop duplicate consecutive points."""
     p = np.asarray(points, dtype=np.float64)
@@ -253,15 +314,15 @@ def build_path(
     Steps (mirroring the simulation):
       1. validate the path and drop repeated points;
       2. add ``z_offset`` to every z (training paths sit 0.5 m above the terrain surface);
-      3. resample by arc length to 15 coarse points -- this *is* the observed path;
-      4. resample **the 15 coarse points** to 64 dense points (corner-cutting included).
+      3. resample to 15 coarse points with corner vertices preserved;
+      4. resample **the 15 coarse points** to 64 dense points with vertices preserved.
 
     Args:
         points_w: ``(N, 3)`` planner path in world metres, ordered from the task start to the
             goal. The planner's z is expected at the terrain surface.
         z_offset: Height added to every point; keep the training value (0.5 m) unless the
             planner already emits a raised path (then pass 0.0).
-        num_coarse: Number of observed points (15).
+        num_coarse: Number of coarse points (15).
         num_dense: Number of dense points (64).
 
     Returns:
@@ -269,8 +330,8 @@ def build_path(
     """
     raw = _sanitize_path(points_w)
     lifted = raw + np.array([0.0, 0.0, float(z_offset)], dtype=np.float64)
-    coarse = resample_polyline(lifted, num_coarse)
-    dense = resample_polyline(coarse, num_dense)
+    coarse = resample_preserving_vertices(lifted, num_coarse)
+    dense = resample_preserving_vertices(coarse, num_dense)
     return PathGeometry(
         points_w=coarse,
         dense_w=dense,
@@ -292,7 +353,7 @@ class Projection:
     """Arc length (m) of the closest point on the coarse polyline."""
 
     distance: float
-    """3D distance (m) from the base origin to that closest point -- the `distance_to_path` obs."""
+    """Horizontal (xy) distance (m) from the base origin to that closest point - diagnostic only."""
 
     closest_point: np.ndarray
     """``(3,)`` closest point, in the base frame."""
@@ -301,6 +362,8 @@ class Projection:
 def project_to_path(coarse_base: np.ndarray, cum_coarse: np.ndarray) -> Projection:
     """Project the base origin onto the coarse polyline (``MultiPath._v2_path_metrics`` math).
 
+    Matching training since 2026-12-18, the projection parameter and distance use horizontal
+    body-frame xy, while ``s_glob`` advances along the 3D arc length (``cum_coarse``).
     Segment lengths get the same ``+1e-9`` as the simulation, and ``t`` is clamped to the
     segment, so a robot past either end measures to the endpoint.
     """
@@ -314,14 +377,19 @@ def project_to_path(coarse_base: np.ndarray, cum_coarse: np.ndarray) -> Projecti
     a = p[:-1]
     seg = p[1:] - a
     seg_len = np.linalg.norm(seg, axis=-1) + _EPS
-    t = -(np.sum(a * seg, axis=-1)) / (seg_len**2)
+    a_xy = a[:, :2]
+    seg_xy = seg[:, :2]
+    seg_xy_sq = np.sum(seg_xy * seg_xy, axis=-1) + _EPS
+    t = -(np.sum(a_xy * seg_xy, axis=-1)) / seg_xy_sq
     t = np.clip(t, 0.0, 1.0)
-    proj = a + t[:, None] * seg
-    dist = np.linalg.norm(proj, axis=-1)
+    proj_xy = a_xy + t[:, None] * seg_xy
+    dist = np.linalg.norm(proj_xy, axis=-1)
 
     best = int(np.argmin(dist))
     s_glob = float(cum[best] + t[best] * seg_len[best])
-    return Projection(s_glob=s_glob, distance=float(dist[best]), closest_point=proj[best].copy())
+    return Projection(
+        s_glob=s_glob, distance=float(dist[best]), closest_point=(a[best] + t[best] * seg[best]).copy()
+    )
 
 
 def advance_s_track(s_track: float, s_glob: float, rate: float = SYNC_RATE) -> float:
@@ -364,16 +432,18 @@ def encode_local(
     num_points: int = NUM_LOCAL_POINTS,
     include_start: bool = LOCAL_INCLUDE_START,
     raw_log_distance: bool = LOCAL_RAW_LOG_DISTANCE,
+    distances_m: Optional[Sequence[float]] = LOCAL_DISTANCES_M,
 ) -> np.ndarray:
-    """Flatten the next `horizon_m` metres from `s_track` to the local observation block.
+    """Flatten the local path window from `s_track` to the local observation block.
 
-    v1.6 (2 m / 5 points) contract, straight from ``MultiPath.get_path_local``:
+    Actor-local-only contract (``MultiPath.get_path_local`` with explicit offsets):
 
-    * targets are ``s_track + (i+1) * horizon_m / num_points`` (``include_start=False``), i.e.
-      0.4, 0.8, 1.2, 1.6, 2.0 m. The point on the robot is deliberately excluded: its direction is
-      degenerate (straight up on a flat path) and it is the image attention's near query;
+    * when `distances_m` is given (default ``(0.4, 0.8, 1.2, 2.0, 3.0, 4.5)``), targets are
+      ``s_track + distances_m[i]``; otherwise uniform ``s_track + (i+1) * horizon_m / num_points``.
+      The point on the robot is deliberately excluded: its direction is degenerate (straight up
+      on a flat path) and it is the image attention's near/far query;
     * the distance slot is the **raw** ``log(1 + d)``, not normalised by the row's largest value --
-      the near query shares ``info_proj`` with the goal command, whose distance slot is raw too;
+      the query token shares the raw distance slot layout of the training goal vector;
     * past the end the samples collapse onto the last dense point, as in the simulation.
     """
     dense = np.asarray(dense_base, dtype=np.float64).reshape(-1, 3)
@@ -382,14 +452,19 @@ def encode_local(
         raise ValueError("cum_dense must have one entry per dense point")
     if len(dense) < 2:
         raise ValueError("dense path needs at least two points")
-    if int(num_points) < 1:
-        raise ValueError("num_points must be >= 1")
-
-    if include_start:
-        fraction = np.linspace(0.0, 1.0, int(num_points))
+    if distances_m is not None and len(distances_m) > 0:
+        offsets = np.asarray(list(distances_m), dtype=np.float64)
+        if np.any(offsets <= 0.0):
+            raise ValueError("local path distances must be positive")
+        targets = float(s_track) + offsets
     else:
-        fraction = np.arange(1, int(num_points) + 1, dtype=np.float64) / float(num_points)
-    targets = float(s_track) + fraction * float(horizon_m)
+        if int(num_points) < 1:
+            raise ValueError("num_points must be >= 1")
+        if include_start:
+            fraction = np.linspace(0.0, 1.0, int(num_points))
+        else:
+            fraction = np.arange(1, int(num_points) + 1, dtype=np.float64) / float(num_points)
+        targets = float(s_track) + fraction * float(horizon_m)
 
     idx = np.searchsorted(cum, targets)
     idx = np.clip(idx, 1, len(dense) - 1)
@@ -414,9 +489,8 @@ def encode_local(
 def goal_vector(goal_w: np.ndarray, position_w: np.ndarray, orientation_w: np.ndarray) -> np.ndarray:
     """The 4-dim `target_position`: body-frame unit direction + ``log(d + 1)``.
 
-    Unlike the path points, the log distance is **not** normalised. Uses
-    ``max(d, 1e-6)`` in the denominator only (the log uses the raw distance), matching
-    `RobotNavigationGoalCommand._update_command`.
+    Kept for diagnostics/legacy code only: the current actor observation has no `target_position`
+    (removed 2026-12-18); only the training-time critic still consumes it.
     """
     goal = np.asarray(goal_w, dtype=np.float64).reshape(1, 3)
     body = world_to_base(goal, position_w, orientation_w)[0]
@@ -427,28 +501,25 @@ def goal_vector(goal_w: np.ndarray, position_w: np.ndarray, orientation_w: np.nd
 
 def assemble_policy_obs(
     proprio: np.ndarray,
-    target_position: np.ndarray,
-    target_path: np.ndarray,
     target_path_local: np.ndarray,
     depth_image: np.ndarray,
 ) -> np.ndarray:
-    """Concatenate the observation exactly as `ActorCriticSRU` slices it.
+    """Concatenate the actor observation exactly as `ActorCriticSRU` slices it.
 
-    Layout: ``[proprio 16][target_path 60][target_path_local 20][depth 2560]``, where the
-    16 proprio values are ``[lin_vel 3][ang_vel 3][gravity 3][last_action 3][goal 4]``.
-    `proprio` here is the 12-dim block (lin vel, ang vel, gravity, last action); the goal comes in
-    as its own argument. `distance_to_path` is not part of the observation (2026-12-07).
+    Layout (actor-local-only, 2026-12-18)::
+
+        [proprio 12][target_path_local 24][depth 2560]   = 2596
+
+    The 12 proprio values are ``[lin_vel 3][ang_vel 3][projected_gravity 3][last_action 3]``;
+    there is no `target_position` and no global `target_path`, and `distance_to_path` is not part
+    of the observation. `target_path_local` is the 6-point 0.4-4.5 m block (24 values).
     """
     proprio = np.asarray(proprio, dtype=np.float64).reshape(-1)
-    target_position = np.asarray(target_position, dtype=np.float64).reshape(-1)
-    target_path = np.asarray(target_path, dtype=np.float64).reshape(-1)
     target_path_local = np.asarray(target_path_local, dtype=np.float64).reshape(-1)
     depth_image = np.asarray(depth_image, dtype=np.float64).reshape(-1)
 
     checks = [
-        ("proprio", proprio, PROPRIO_DIM - 4),
-        ("target_position", target_position, 4),
-        ("target_path", target_path, GLOBAL_PATH_DIM),
+        ("proprio", proprio, PROPRIO_DIM),
         ("target_path_local", target_path_local, LOCAL_PATH_DIM),
         ("depth_image", depth_image, DEPTH_FEATURES),
     ]
@@ -456,9 +527,7 @@ def assemble_policy_obs(
         if value.size != expected:
             raise ValueError(f"{name} must have {expected} values, got {value.size}")
 
-    obs = np.concatenate(
-        [proprio, target_position, target_path, target_path_local, depth_image]
-    )
+    obs = np.concatenate([proprio, target_path_local, depth_image])
     assert obs.size == OBS_DIM, f"observation must have {OBS_DIM} values, got {obs.size}"
     return obs.astype(np.float32)
 
@@ -476,14 +545,14 @@ class PathStep:
     """Tracker position after this step's ratchet (m along the route)."""
 
     distance_to_path: float
-    """3D distance (m) from the base to the closest point on the path - **diagnostic only**, it is
-    not part of the policy observation (removed 2026-12-07)."""
+    """Horizontal (xy) distance (m) from the base to the closest point on the path -
+    **diagnostic only**, not part of the policy observation."""
 
     target_path: np.ndarray
-    """``(60,)`` global path observation."""
+    """``(60,)`` global path observation (diagnostic only; not fed to the actor)."""
 
     target_path_local: np.ndarray
-    """``(20,)`` local 2 m path observation (raw log distance)."""
+    """``(24,)`` local path observation: 6 points at 0.4-4.5 m, raw log distance."""
 
 
 class PathObsBuilder:
@@ -495,8 +564,7 @@ class PathObsBuilder:
         builder.set_path(planner_path_world, pose=(pos_w, quat_w))   # on a new segment
         while running:
             step = builder.step(pos_w, quat_w)                       # exactly once per 5 Hz tick
-            obs = assemble_policy_obs(proprio12, goal_vector(goal_w, pos_w, quat_w),
-                                      step.target_path, step.target_path_local, depth2560)
+            obs = assemble_policy_obs(proprio12, step.target_path_local, depth2560)
 
     `step` mutates the tracker, so call it **once** per control step (the simulation's
     `get_all_path_metrics` has the same non-idempotent contract).
@@ -512,6 +580,7 @@ class PathObsBuilder:
         sync_rate: float = SYNC_RATE,
         include_start: bool = LOCAL_INCLUDE_START,
         raw_log_distance: bool = LOCAL_RAW_LOG_DISTANCE,
+        distances_m: Optional[Sequence[float]] = LOCAL_DISTANCES_M,
     ) -> None:
         self.z_offset = float(z_offset)
         self.horizon_m = float(horizon_m)
@@ -521,6 +590,7 @@ class PathObsBuilder:
         self.sync_rate = float(sync_rate)
         self.include_start = bool(include_start)
         self.raw_log_distance = bool(raw_log_distance)
+        self.distances_m = None if distances_m is None else tuple(float(d) for d in distances_m)
         self.geometry: Optional[PathGeometry] = None
         self.s_track = 0.0
 
@@ -594,5 +664,6 @@ class PathObsBuilder:
                 num_points=self.num_local,
                 include_start=self.include_start,
                 raw_log_distance=self.raw_log_distance,
+                distances_m=self.distances_m,
             ),
         )

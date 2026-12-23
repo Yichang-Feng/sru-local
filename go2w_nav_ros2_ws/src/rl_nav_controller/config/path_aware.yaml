@@ -35,7 +35,8 @@ rl_nav_controller:
     path_z_offset: 0.5
     goal_z_offset: 0.5
     planner_path_z_offset: 0.5
-    local_horizon_m: 2.0
+    # actor-local-only: 6 non-uniform local points at 0.4/0.8/1.2/2.0/3.0/4.5 m（fixed in path_obs.py）
+    local_horizon_m: 4.5
     control_frequency: 5.0
 
     # --- 安全 / 生命周期 ---
@@ -50,6 +51,9 @@ rl_nav_controller:
     action_alpha_vx: 0.1
     action_alpha_vy: 0.5
     action_alpha_wz: 0.5
+    # 2026-12-21+ 策略是非倒车动作空间 vx = 1.5*max(tanh(a_vx),0)：默认 0.0 在低通前后都把 vx 截到 >=0；
+    # 设成负值（如 -1.5）可恢复旧的可倒车指令范围用于老 checkpoint / A-B 对照。
+    min_forward_velocity: 0.0
     # 输出死区：到点附近策略仍会给几 cm/s 的小速度，底盘会前后晃。
     # 任一分量低于阈值就发 0，直到超过 cmd_deadband_exit 倍阈值才放行（滞环）。0 = 关闭该轴。
     # 只在离目标 cmd_deadband_radius 以内生效（<=0 = 全程生效），正常沿路径行驶不受影响。

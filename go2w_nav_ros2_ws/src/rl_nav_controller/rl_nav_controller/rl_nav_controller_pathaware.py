@@ -5,14 +5,17 @@ Same role as the old ``rl_nav_controller_stairs`` node -- subscribe to the globa
 ``/cmd_vel`` and ``/local_planner/status`` -- but the observation and the policy are the
 path-aware pair:
 
-    obs 2656 = [proprio 16 | path 80 | depth 2560]
-    path 80  = [target_path 60 | target_path_local 20]        (see path_obs.py)
+    obs 2596 = [proprio 12 | target_path_local 24 | depth 2560]
+    path 24  = 6 local points at 0.4/0.8/1.2/2.0/3.0/4.5 m from `s_track` (see path_obs.py)
     policy.onnx      : obs -> pre-tanh action (3), with explicit h/c inputs and outputs
     vae_encoder.onnx : 1x1x40x64 depth -> 1x64x5x8 features, flattened to 2560
 
-There is **no look-ahead / carrot point**: the network attends to the whole path. The node's job
-is to hand it the path exactly as the simulation encoded it and to keep the episode semantics
-(hidden-state reset per segment, arrival at the path terminal, watchdogs).
+The actor sees **only** the six-point local path window (no global `target_path`, no
+`target_position`; actor-local-only contract, 2026-12-18) plus depth; the export uses the
+PathContextFiLM + near/far query split architecture. The node's job is to hand it the local path
+exactly as the simulation encoded it and to keep the episode semantics (hidden-state reset per
+segment, arrival at the path terminal, watchdogs). The forward vx command is non-negative
+(`vx = 1.5 * max(tanh(a_vx), 0)`, 2026-12-21 no-reverse action space).
 
 Topics (defaults match ``config/path_aware.yaml`` and the sru-local stack):
 
@@ -51,11 +54,11 @@ from std_msgs.msg import Bool, String
 
 try:  # installed package layout
     from rl_nav_controller.path_obs import (
+        LOCAL_DISTANCES_M,
         LOCAL_HORIZON_M,
         OBS_DIM,
         PathObsBuilder,
         assemble_policy_obs,
-        goal_vector,
     )
 except ImportError:  # running from the source tree
     _here = os.path.dirname(os.path.abspath(__file__))
@@ -63,11 +66,11 @@ except ImportError:  # running from the source tree
         if _candidate not in sys.path:
             sys.path.insert(0, _candidate)
     from path_obs import (  # type: ignore[no-redef]
+        LOCAL_DISTANCES_M,
         LOCAL_HORIZON_M,
         OBS_DIM,
         PathObsBuilder,
         assemble_policy_obs,
-        goal_vector,
     )
 
 try:
@@ -186,6 +189,13 @@ class PathAwareController(Node):
         self.alpha_vx = float(self.declare_parameter("action_alpha_vx", 0.1).value)
         self.alpha_vy = float(self.declare_parameter("action_alpha_vy", 0.5).value)
         self.alpha_wz = float(self.declare_parameter("action_alpha_wz", 0.5).value)
+        # Forward-only action parameterization of the 2026-12-21+ policy: the training action maps
+        # `vx = 1.5 * max(tanh(a_vx), 0)`. The default 0.0 clamps reverse commands to zero both
+        # before and after the low-pass filter (and on the filter state); a negative value (e.g.
+        # -1.5) restores a reverse-capable command envelope for old checkpoints / A-B tests.
+        self.min_forward_velocity = float(
+            self.declare_parameter("min_forward_velocity", 0.0).value
+        )
 
         # Output deadband, active only within `cmd_deadband_radius` of the goal. Near the goal the
         # policy keeps emitting a few cm/s (it was trained with the episode ending there, never
@@ -271,7 +281,11 @@ class PathAwareController(Node):
         self._tf_buffer = None
         self._tf_listener = None
 
-        self.path_builder = PathObsBuilder(z_offset=self._extra_path_z, horizon_m=self.local_horizon_m)
+        self.path_builder = PathObsBuilder(
+            z_offset=self._extra_path_z,
+            horizon_m=self.local_horizon_m,
+            distances_m=LOCAL_DISTANCES_M,
+        )
 
         # ---------------------------------------------------------------- ROS I/O
         self.bridge = CvBridge()
@@ -654,8 +668,6 @@ class PathAwareController(Node):
         )
         obs = assemble_policy_obs(
             proprio12,
-            goal_vector(goal_w, self.robot_pos_w, self.robot_quat_w),
-            step.target_path,
             step.target_path_local,
             depth_embedding,
         )
@@ -670,10 +682,15 @@ class PathAwareController(Node):
         self.last_action = raw_action
 
         cmd = np.tanh(raw_action) * ACTION_SCALE
+        # Training action space (2026-12-21): vx is forward-only. Clamp here exactly like the
+        # training PerceptiveNavigationSE2Action (nonnegative_vx / min_forward_velocity), then
+        # also clamp the low-pass output and state below.
+        cmd[0] = max(cmd[0], self.min_forward_velocity)
         if self.policy_cmd_pub is not None:
             self.policy_cmd_pub.publish(_make_twist(cmd))
         alpha = np.array([self.alpha_vx, self.alpha_vy, self.alpha_wz], dtype=np.float64)
         self.prev_cmd = alpha * self.prev_cmd + (1.0 - alpha) * cmd
+        self.prev_cmd[0] = max(self.prev_cmd[0], self.min_forward_velocity)
         if self.cmd_deadband_radius <= 0.0 or dist_goal <= self.cmd_deadband_radius:
             self.prev_cmd = self._apply_deadband(self.prev_cmd)
         else:

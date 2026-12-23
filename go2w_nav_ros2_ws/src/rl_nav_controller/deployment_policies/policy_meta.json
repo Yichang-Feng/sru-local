@@ -1,14 +1,26 @@
 {
-  "source_checkpoint": "/home/yichangfeng/sru-path-aware/IsaacLab/logs/rsl_rl/go2w_navigation_mdpo_pathaware_v1p6/2026-12-07_19-20-07_go2w_v1p8_stairh010_bar3_obs16_r3/model_3998.pt",
-  "iteration": 3998,
-  "num_actor_obs": 2656,
+  "source_checkpoint": "/home/yichangfeng/sru-path-aware/IsaacLab/logs/rsl_rl/go2w_navigation_ppo_pathaware_v1p6/2026-12-22_18-23-58_klstab_pathz_lr25_e100_blk05_10_2000_gridfb_6000/model_3500.pt",
+  "iteration": 3500,
+  "num_actor_obs": 2596,
   "num_critic_obs": 5793,
   "num_actions": 3,
-  "path_length": 80,
-  "num_waypoints": 20,
+  "path_length": 24,
+  "num_waypoints": 6,
+  "critic_path_length": 80,
   "near_far_attention": true,
-  "local_path_points": 5,
-  "local_path_horizon_m": 2.0,
+  "near_query_points": 4,
+  "local_path_points": 6,
+  "local_path_horizon_m": 4.5,
+  "local_path_distances_m": [
+    0.4,
+    0.8,
+    1.2,
+    2.0,
+    3.0,
+    4.5
+  ],
+  "actor_has_target_position": false,
+  "path_context_gate": true,
   "image_input_dims": [
     64,
     5,
@@ -21,14 +33,13 @@
     1.0,
     1.0
   ],
+  "min_forward_velocity": 0.0,
   "obs_layout": [
     "base_lin_vel:3",
     "base_ang_vel:3",
     "projected_gravity:3",
     "last_action:3",
-    "target_position:4",
-    "target_path:60",
-    "target_path_local:20",
+    "target_path_local:24",
     "depth_image:2560"
   ]
 }
