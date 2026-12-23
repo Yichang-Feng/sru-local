@@ -12,8 +12,8 @@
 # 旧版 depth_module.profile / rgb_camera.profile / filters 启动参数也已废弃。
 # ==============================================================================
 
-depth_module.depth_profile: "640x480x15"
-rgb_camera.color_profile: "640x480x15"
+depth_module.depth_profile: "848x480x15"
+rgb_camera.color_profile: "848x480x15"
 
 depth_module.emitter_enabled: 1
 depth_module.laser_power: 360.0

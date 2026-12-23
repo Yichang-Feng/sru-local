@@ -2,7 +2,7 @@
 """sru_global.launch.py —— SRU 控制器“全局路径结合”模式。
 
 默认同时启动：SRU 控制器（rl_nav_controller_stairs）、RealSense 深度相机节点
-（/camera/camera/depth/image_rect_raw，640x480@15 + 滤波）以及相机静态 TF
+（/camera/camera/depth/image_rect_raw，848x480@15 + 滤波）以及相机静态 TF
 （base_link -> camera_link）。全局规划器、底盘桥、定位由团队元仓库的其他模块提供。
 相机和 TF 可分别用 enable_camera:=false / enable_camera_tf:=false 关闭。
 默认相机先启动，SRU 控制器延迟 camera_startup_delay（默认 4.0s）后再拉起；
@@ -37,8 +37,8 @@ def _default_camera_config_path():
 
 
 CAMERA_DEFAULT_PARAMS = {
-    'depth_module.depth_profile': '640x480x15',
-    'rgb_camera.color_profile': '640x480x15',
+    'depth_module.depth_profile': '848x480x15',
+    'rgb_camera.color_profile': '848x480x15',
     'align_depth.enable': False,
     'pointcloud.enable': False,
     'clip_distance': -1.0,
