@@ -49,7 +49,7 @@ rl_nav_controller:
     use_fixed_hidden_state: true
     fixed_hidden_state_path: ''
     backward_velocity_limit: 0.1
-    # 点云门口检测（实验特性，默认关闭；见 rl_nav_controller/pointcloud_door_detector.py）
-    use_cloud_door_detector: false
+    # 点云门口检测（默认开启；见 rl_nav_controller/pointcloud_door_detector.py）
+    use_cloud_door_detector: true
     cloud_door_topic: /lio/cloud_world
     cloud_door_lookahead: 0.5

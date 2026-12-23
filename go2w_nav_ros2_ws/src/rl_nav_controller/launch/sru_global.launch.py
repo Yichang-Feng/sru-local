@@ -186,8 +186,8 @@ def generate_launch_description():
         'fixed_hidden_state_path', default_value='',
         description='固定初始隐状态 .npz 路径（留空自动使用模型同目录 fixed_hidden_state.npz）')
     use_cloud_door_detector_arg = DeclareLaunchArgument(
-        'use_cloud_door_detector', default_value='false',
-        description='启用点云门口检测并在门口缩短前瞻点（实验特性，默认关闭）')
+        'use_cloud_door_detector', default_value='true',
+        description='启用点云门口检测并在门口缩短前瞻点（默认开启；设 false 关闭）')
     cloud_door_topic_arg = DeclareLaunchArgument(
         'cloud_door_topic', default_value='/lio/cloud_world',
         description='点云话题（sensor_msgs/PointCloud2，world 系，会经 TF 转到 map 系）')
