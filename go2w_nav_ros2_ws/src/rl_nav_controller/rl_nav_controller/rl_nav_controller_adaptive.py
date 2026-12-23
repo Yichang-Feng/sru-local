@@ -1094,6 +1094,13 @@ class NavigationPolicyNode(Node):
                 self.target_yaw_w = carrot_yaw
                 debug_info['lookahead'] = lookahead
                 debug_info['cloud_door_override'] = True
+                if hasattr(self, 'get_logger'):
+                    self.get_logger().info(
+                        f'[CloudDoor] override lookahead -> {lookahead:.2f}m '
+                        f'(state={det.state}, kind={det.kind}, width={det.width_m:.2f}m, '
+                        f'distance={det.distance_m:.2f}m)',
+                        throttle_duration_sec=1.0
+                    )
 
     def _publish_adaptive_debug(self, debug_info):
         """Publish the lookahead tracker's debug_info for the offline logger."""
@@ -2306,7 +2313,12 @@ class NavigationPolicyNode(Node):
                     f'(target={debug_info.get("l_target", 0.0):.2f}m, '
                     f'curv={debug_info.get("l_curv", 0.0):.2f}m, clear={debug_info.get("l_clear", 0.0):.2f}m, '
                     f'dcorner={debug_info.get("d_corner", 0.0):.2f}m, '
-                    f'turn={debug_info.get("turn_deg", 0.0):.1f}°, narrow={debug_info.get("in_narrow", False)})',
+                    f'turn={debug_info.get("turn_deg", 0.0):.1f}°, narrow={debug_info.get("in_narrow", False)})'
+                    + (f' cloud={debug_info.get("cloud_door_state", "n/a")}/{debug_info.get("cloud_door_kind", "n/a")}'
+                       f' w={debug_info.get("cloud_door_width", 0.0):.2f}m'
+                       f' d={debug_info.get("cloud_door_distance", 0.0):.2f}m'
+                       f' override={debug_info.get("cloud_door_override", False)}'
+                       if "cloud_door_state" in debug_info else ''),
                     throttle_duration_sec=1.0
                 )
             else:
