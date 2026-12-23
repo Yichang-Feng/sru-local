@@ -1025,8 +1025,13 @@ class NavigationPolicyNode(Node):
             n_points = int(msg.width) * int(msg.height)
             if n_points <= 0:
                 return
-            tf_stamped = self.tf_buffer.lookup_transform(
-                'map', msg.header.frame_id, Time(), timeout=Duration(seconds=0.05))
+            try:
+                tf_stamped = self.tf_buffer.lookup_transform(
+                    'map', msg.header.frame_id, Time(), timeout=Duration(seconds=0.05))
+            except Exception:
+                # map<-world TF only exists after localization succeeds; before
+                # /initialpose this is the normal startup state, so stay quiet.
+                return
             q = tf_stamped.transform.rotation
             try:
                 from scipy.spatial.transform import Rotation as _Rot
