@@ -1,6 +1,6 @@
 {
-  "source_checkpoint": "/home/yichangfeng/sru-path-aware/IsaacLab/logs/rsl_rl/go2w_navigation_ppo_pathaware_v1p6/2026-12-22_18-23-58_klstab_pathz_lr25_e100_blk05_10_2000_gridfb_6000/model_3500.pt",
-  "iteration": 3500,
+  "source_checkpoint": "/home/yichangfeng/sru-path-aware/IsaacLab/logs/rsl_rl/go2w_navigation_ppo_pathaware_v1p6/2026-12-22_18-23-58_klstab_pathz_lr25_e100_blk05_10_2000_gridfb_6000/model_4000.pt",
+  "iteration": 4000,
   "num_actor_obs": 2596,
   "num_critic_obs": 5793,
   "num_actions": 3,
