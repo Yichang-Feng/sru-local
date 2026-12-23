@@ -185,6 +185,15 @@ def generate_launch_description():
     fixed_hidden_state_path_arg = DeclareLaunchArgument(
         'fixed_hidden_state_path', default_value='',
         description='固定初始隐状态 .npz 路径（留空自动使用模型同目录 fixed_hidden_state.npz）')
+    use_cloud_door_detector_arg = DeclareLaunchArgument(
+        'use_cloud_door_detector', default_value='false',
+        description='启用点云门口检测并在门口缩短前瞻点（实验特性，默认关闭）')
+    cloud_door_topic_arg = DeclareLaunchArgument(
+        'cloud_door_topic', default_value='/lio/cloud_world',
+        description='点云话题（sensor_msgs/PointCloud2，world 系，会经 TF 转到 map 系）')
+    cloud_door_lookahead_arg = DeclareLaunchArgument(
+        'cloud_door_lookahead', default_value='0.5',
+        description='检测到门口时使用的前瞻距离 (m)')
 
     global_node = Node(
         package='rl_nav_controller',
@@ -252,6 +261,11 @@ def generate_launch_description():
             'use_fixed_hidden_state': PythonExpression(
                 ["'true' == '", LaunchConfiguration('use_fixed_hidden_state'), "'"]),
             'fixed_hidden_state_path': LaunchConfiguration('fixed_hidden_state_path'),
+            'use_cloud_door_detector': PythonExpression(
+                ["'true' == '", LaunchConfiguration('use_cloud_door_detector'), "'"]),
+            'cloud_door_topic': LaunchConfiguration('cloud_door_topic'),
+            'cloud_door_lookahead': PythonExpression(
+                ["float('", LaunchConfiguration('cloud_door_lookahead'), "')"]),
         }],
         remappings=[
             ('/path_manager/path_manager_ros/nav_vel', LaunchConfiguration('cmd_vel_topic')),
@@ -309,6 +323,9 @@ def generate_launch_description():
         angular_velocity_limit_arg,
         use_fixed_hidden_state_arg,
         fixed_hidden_state_path_arg,
+        use_cloud_door_detector_arg,
+        cloud_door_topic_arg,
+        cloud_door_lookahead_arg,
         # RealSense starts first; the SRU controller starts after camera_startup_delay
         # (skipped when enable_camera:=false) so startup health checks see depth frames.
         TimerAction(

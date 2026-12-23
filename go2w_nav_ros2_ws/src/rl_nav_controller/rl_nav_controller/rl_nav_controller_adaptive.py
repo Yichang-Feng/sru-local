@@ -25,7 +25,7 @@ from rcl_interfaces.msg import SetParametersResult
 
 from geometry_msgs.msg import Twist, PoseStamped
 from nav_msgs.msg import Odometry, Path
-from sensor_msgs.msg import Image, Joy
+from sensor_msgs.msg import Image, Joy, PointCloud2
 from std_msgs.msg import Header, Bool, String
 from visualization_msgs.msg import Marker
 
@@ -39,6 +39,10 @@ from rl_nav_controller.utils import subtract_frame_transforms, transform_points,
 from rl_nav_controller import constants
 from rl_nav_controller.visualization import VisualizationManager
 from rl_nav_controller.waypoint_manager import WaypointManager
+from rl_nav_controller.pointcloud_door_detector import (
+    PointCloudDoorDetector,
+    transform_points as cloud_transform_points,
+)
 import math
 
 try:
@@ -475,6 +479,12 @@ class NavigationPolicyNode(Node):
         # use_fixed_hidden_state=false to restore the legacy all-zero reset.
         self.declare_parameter('use_fixed_hidden_state', True)
         self.declare_parameter('fixed_hidden_state_path', '')
+        # Point-cloud door detector (experimental, default off). When enabled,
+        # a confirmed door throat ahead on the global path shortens the
+        # lookahead target to cloud_door_lookahead.
+        self.declare_parameter('use_cloud_door_detector', False)
+        self.declare_parameter('cloud_door_topic', '/lio/cloud_world')
+        self.declare_parameter('cloud_door_lookahead', 0.5)
         self.declare_parameter('segment_arrive_threshold', getattr(constants, 'SEGMENT_ARRIVE_THRESHOLD', 0.20))
         self.declare_parameter('blocked_timeout', getattr(constants, 'BLOCKED_TIMEOUT', 4.0))
         self.declare_parameter('blocked_dist_threshold', getattr(constants, 'BLOCKED_DIST_THRESHOLD', 0.1))
@@ -547,6 +557,13 @@ class NavigationPolicyNode(Node):
         self.angular_velocity_scale = float(self.get_parameter('angular_velocity_scale').value)
         self.angular_velocity_limit = float(self.get_parameter('angular_velocity_limit').value)
         self.backward_velocity_limit = float(self.get_parameter('backward_velocity_limit').value)
+        self.use_cloud_door_detector = bool(self.get_parameter('use_cloud_door_detector').value)
+        self.cloud_door_topic = str(self.get_parameter('cloud_door_topic').value).strip()
+        self.cloud_door_lookahead = float(self.get_parameter('cloud_door_lookahead').value)
+        self.cloud_door_detector = (PointCloudDoorDetector()
+                                    if self.use_cloud_door_detector else None)
+        self._cloud_door_points_map = None
+        self._cloud_door_rx_time = None
         if self.lateral_velocity_scale < 0.0:
             self.get_logger().warn(
                 f'Invalid lateral_velocity_scale={self.lateral_velocity_scale}; using 0.6.')
@@ -796,6 +813,14 @@ class NavigationPolicyNode(Node):
             self.tf_buffer = None
             self.tf_listener = None
 
+        self.cloud_door_subscriber = None
+        if self.use_cloud_door_detector:
+            self.cloud_door_subscriber = self.create_subscription(
+                PointCloud2, self.cloud_door_topic, self.cloud_door_callback, 1)
+            self.get_logger().info(
+                f'[CloudDoor] enabled: topic={self.cloud_door_topic}, '
+                f'door_lookahead={self.cloud_door_lookahead:.2f}m')
+
         # State variables - Robot state
         self.map_frame_id = None
         self.robot_frame_id = None
@@ -991,6 +1016,84 @@ class NavigationPolicyNode(Node):
             except Exception:
                 pass
         return self.robot_pos_w, self.robot_orientation_w
+
+    def cloud_door_callback(self, msg):
+        """Store the latest /lio/cloud_world cloud transformed into the map frame."""
+        try:
+            if self.tf_buffer is None:
+                return
+            n_points = int(msg.width) * int(msg.height)
+            if n_points <= 0:
+                return
+            tf_stamped = self.tf_buffer.lookup_transform(
+                'map', msg.header.frame_id, Time(), timeout=Duration(seconds=0.05))
+            q = tf_stamped.transform.rotation
+            try:
+                from scipy.spatial.transform import Rotation as _Rot
+                Rm = _Rot.from_quat([q.x, q.y, q.z, q.w]).as_matrix()
+            except Exception:
+                return
+            t = np.array([tf_stamped.transform.translation.x,
+                          tf_stamped.transform.translation.y,
+                          tf_stamped.transform.translation.z], dtype=np.float64)
+            offsets = {f.name: int(f.offset) for f in msg.fields}
+            if not all(k in offsets for k in ('x', 'y', 'z')):
+                return
+            step = int(msg.point_step)
+            raw = np.frombuffer(msg.data, dtype=np.uint8)
+            if raw.size < n_points * step:
+                return
+            rows = raw[:n_points * step].reshape(n_points, step)
+
+            def col(name):
+                off = offsets[name]
+                return np.ascontiguousarray(rows[:, off:off + 4]).view('<f4').reshape(-1)
+
+            pts = np.stack([col('x'), col('y'), col('z')], axis=1).astype(np.float64)
+            pts = pts[np.isfinite(pts).all(axis=1)]
+            self._cloud_door_points_map = cloud_transform_points(pts, Rm, t)
+            self._cloud_door_rx_time = time.time()
+        except Exception as exc:
+            self.get_logger().warn(f'[CloudDoor] cloud callback failed: {exc}',
+                                   throttle_duration_sec=5.0)
+
+    def _apply_cloud_door_lookahead(self, debug_info, pos_for_tracking):
+        """Shorten the look-ahead carrot when the cloud detector sees a door throat."""
+        detector = getattr(self, 'cloud_door_detector', None)
+        if detector is None:
+            return
+        debug_info['cloud_door_state'] = 'none'
+        debug_info['cloud_door_kind'] = 'none'
+        pts = getattr(self, '_cloud_door_points_map', None)
+        rx_time = getattr(self, '_cloud_door_rx_time', None)
+        if pts is None or rx_time is None or (time.time() - rx_time) > 1.0:
+            return
+        tracking_frame = getattr(self.path_tracker, 'frame_id', 'map')
+        if tracking_frame and tracking_frame != 'map':
+            return
+        path_pts = getattr(self.path_tracker, 'points', None)
+        if path_pts is None or len(path_pts) < 2:
+            return
+        path_xy = np.asarray([p[:2] for p in path_pts], dtype=np.float64)
+        pos_ref = pos_for_tracking if pos_for_tracking is not None else self.robot_pos_w
+        if pos_ref is None:
+            return
+        robot_z = float(pos_ref[2]) if len(pos_ref) >= 3 else 0.0
+        det = detector.update(pts, path_xy, self.path_tracker.current_progress, robot_z)
+        debug_info['cloud_door_state'] = det.state
+        debug_info['cloud_door_kind'] = det.kind
+        debug_info['cloud_door_width'] = float(det.width_m)
+        debug_info['cloud_door_distance'] = float(det.distance_m)
+        debug_info['cloud_door_override'] = False
+        if det.state in ('ahead', 'passing') and det.kind != 'none':
+            lookahead = float(getattr(self, 'cloud_door_lookahead', 0.5))
+            lookahead = max(float(getattr(self, 'lookahead_min', 0.4)), lookahead)
+            carrot_pt, carrot_yaw = self.path_tracker.get_lookahead_point(lookahead_dist=lookahead)
+            if carrot_pt is not None:
+                self.target_pos_w = carrot_pt
+                self.target_yaw_w = carrot_yaw
+                debug_info['lookahead'] = lookahead
+                debug_info['cloud_door_override'] = True
 
     def _publish_adaptive_debug(self, debug_info):
         """Publish the lookahead tracker's debug_info for the offline logger."""
@@ -1815,6 +1918,8 @@ class NavigationPolicyNode(Node):
         self._task_goal_xy = new_goal_xy.tolist()
         self.path_tracker.set_path(pts, terminal_yaw=terminal_yaw, frame_id=frame_id if frame_id else 'map')
         self.blocked_detector.reset(self.robot_odom_time, progress_s=0.0)
+        if getattr(self, 'cloud_door_detector', None) is not None:
+            self.cloud_door_detector.reset()
         if is_new_task:
             self._reset_policy_state(
                 f"new global task, terminal=[{new_goal_xy[0]:.2f}, {new_goal_xy[1]:.2f}]")
@@ -2193,6 +2298,7 @@ class NavigationPolicyNode(Node):
                 )
                 self.target_pos_w = carrot_pt
                 self.target_yaw_w = carrot_yaw
+                self._apply_cloud_door_lookahead(debug_info, pos_for_tracking)
                 self._publish_adaptive_debug(debug_info)
                 self.get_logger().info(
                     f'[AdaptiveLookahead][{debug_info.get("mode", "both")}/{debug_info.get("switch_mode", "curvature")}] '
