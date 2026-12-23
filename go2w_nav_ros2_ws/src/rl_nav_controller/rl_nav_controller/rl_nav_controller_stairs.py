@@ -631,6 +631,7 @@ class StairsNavigationPolicyNode(NavigationPolicyNode):
                 )
                 self.target_pos_w = carrot_pt
                 self.target_yaw_w = carrot_yaw
+                self._apply_cloud_door_lookahead(debug_info, pos_for_tracking)
                 self._publish_adaptive_debug(debug_info)
                 self.get_logger().info(
                     f'[AdaptiveLookahead][{debug_info.get("mode", "both")}/{debug_info.get("switch_mode", "curvature")}] '
@@ -638,7 +639,12 @@ class StairsNavigationPolicyNode(NavigationPolicyNode):
                     f'(target={debug_info.get("l_target", 0.0):.2f}m, '
                     f'curv={debug_info.get("l_curv", 0.0):.2f}m, clear={debug_info.get("l_clear", 0.0):.2f}m, '
                     f'dcorner={debug_info.get("d_corner", 0.0):.2f}m, '
-                    f'turn={debug_info.get("turn_deg", 0.0):.1f}°, narrow={debug_info.get("in_narrow", False)})',
+                    f'turn={debug_info.get("turn_deg", 0.0):.1f}°, narrow={debug_info.get("in_narrow", False)})'
+                    + (f' cloud={debug_info.get("cloud_door_state", "n/a")}/{debug_info.get("cloud_door_kind", "n/a")}'
+                       f' w={debug_info.get("cloud_door_width", 0.0):.2f}m'
+                       f' d={debug_info.get("cloud_door_distance", 0.0):.2f}m'
+                       f' override={debug_info.get("cloud_door_override", False)}'
+                       if "cloud_door_state" in debug_info else ''),
                     throttle_duration_sec=1.0
                 )
             else:

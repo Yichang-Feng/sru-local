@@ -194,3 +194,26 @@ def test_controller_lookahead_override_behind_feature_flag():
     NavigationPolicyNode._apply_cloud_door_lookahead(stub2, info2, None)
     assert 'cloud_door_override' not in info2
     assert stub2.target_pos_w is None
+
+
+def test_stairs_node_applies_cloud_door_override_before_publish():
+    """The stairs node duplicates the adaptive lookahead loop; it must also apply
+    the cloud door override (and log its state) like the adaptive node does."""
+    import ast
+
+    path = os.path.join(PACKAGE_ROOT, 'rl_nav_controller',
+                        'rl_nav_controller_stairs.py')
+    with open(path, encoding='utf-8') as f:
+        src = f.read()
+    tree = ast.parse(src)
+    stairs_cls = next(n for n in tree.body
+                      if isinstance(n, ast.ClassDef)
+                      and n.name == 'StairsNavigationPolicyNode')
+    fn = next(n for n in stairs_cls.body
+              if isinstance(n, ast.FunctionDef) and n.name == 'generate_cmd_vel')
+    body_src = ast.get_source_segment(src, fn)
+    apply_idx = body_src.index('_apply_cloud_door_lookahead(')
+    pub_idx = body_src.index('_publish_adaptive_debug(debug_info)')
+    assert apply_idx < pub_idx
+    assert 'cloud_door_state' in body_src
+    assert 'override=' in body_src
