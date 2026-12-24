@@ -74,6 +74,7 @@ def generate_launch_description() -> LaunchDescription:
         _arg("cmd_deadband_radius", "1.0", "只在离目标这么近时启用死区 (m)；<=0 全程启用"),
         _arg("policy_cmd_topic", "/path_aware/policy_cmd", "低通前策略指令话题；空串 = 不发布"),
         _arg("trace_topic", "/path_aware/trace", "逐拍策略 trace 话题（离线复现用）；空串 = 不发布"),
+        _arg("depth64_topic", "/path_aware/depth64", "逐拍 64x40 深度话题（轻量录制用）；空串 = 不发布"),
         _arg("auto_unlock_bridge", "true", "首次收到里程计后置 /startNavi=True；退出时置 False"),
         _arg("debug_log", "false", "每秒打印 cmd / 速度 / s_track / d_path"),
     ]
@@ -125,6 +126,7 @@ def generate_launch_description() -> LaunchDescription:
                 "cmd_deadband_radius": LaunchConfiguration("cmd_deadband_radius"),
                 "policy_cmd_topic": LaunchConfiguration("policy_cmd_topic"),
                 "trace_topic": LaunchConfiguration("trace_topic"),
+                "depth64_topic": LaunchConfiguration("depth64_topic"),
                 "auto_unlock_bridge": LaunchConfiguration("auto_unlock_bridge"),
                 "debug_log": LaunchConfiguration("debug_log"),
             }

@@ -6,7 +6,7 @@ controller gained the ``/path_aware/trace`` topic. The recorder stores one fixed
 ``Float32MultiArray`` row per policy tick in ``trace/trace.bin``:
 
     7 header + raw_action 3 + cmd_pre_lowpass 3 + published_cmd 3
-    + h_in 512 + c_in 512 + obs 2596          (total 3636 floats, little-endian float32)
+    + h_in 512 + c_in 512 + obs 2596          (total 3636 floats, little-endian float64)
 
 with ``obs = [proprio 12 | target_path_local 24 | depth_image 2560]`` (actor-local-only model).
 ``trace/trace_layout.json`` records the exact offsets.
@@ -21,9 +21,10 @@ What this script does (no ROS required):
    ``cmd_pre_lowpass`` and ``published_cmd``;
 3. Checks hidden-state continuity (``h_out/c_out`` of step i vs ``h_in/c_in`` of step i+1) and
    reports segment resets;
-4. If ``depth_raw/index.csv`` has raw frames matching the trace depth stamps, re-encodes the
-   raw depth with the exact deployment preprocessing + ``vae_encoder.onnx`` and compares the
-   2560-dim embedding against ``obs[36:2596]``;
+4. Re-encodes the lightweight 64x40 ``trace/depth64.bin`` frames with ``vae_encoder.onnx`` and
+   compares the 2560-dim embedding against ``obs[36:2596]`` (if no depth64 trace is present but
+   ``depth_raw/index.csv`` has raw frames matching the trace depth stamps, it falls back to the
+   exact raw-depth preprocessing + VAE check);
 5. Writes ``replay_steps.csv`` and ``replay_summary.json`` into ``--out`` (default
    ``<session>/replay``).
 
@@ -105,9 +106,10 @@ def load_trace(session: Path) -> tuple[np.ndarray, dict]:
         )
     layout = json.loads(layout_path.read_text(encoding="utf-8"))
     total = int(layout["total_floats"])
-    raw = np.fromfile(trace_bin, dtype="<f4")
+    dtype = "<f8" if layout.get("dtype", "float32") == "float64" else "<f4"
+    raw = np.fromfile(trace_bin, dtype=dtype)
     if raw.size == 0 or raw.size % total != 0:
-        raise SystemExit(f"trace.bin has {raw.size} float32 values, not a positive multiple of {total}")
+        raise SystemExit(f"trace.bin has {raw.size} values, not a positive multiple of {total}")
     rows = raw.reshape(-1, total)
     return rows, layout
 
@@ -179,6 +181,65 @@ def replay_command_chain(
             held[:] = False
         out_pub[i] = prev
     return out_pre, out_pub
+
+
+def depth64_embedding_check(
+    session: Path,
+    rows: np.ndarray,
+    layout: dict,
+    depth_stamps: np.ndarray,
+    vae_session,
+    tol_s: float,
+) -> dict:
+    """Re-encode recorded 64x40 processed depth rows and compare against trace obs embeddings."""
+    bin_path = session / "trace" / "depth64.bin"
+    result = {"available": bin_path.is_file(), "mode": "depth64", "matched": 0, "rows": []}
+    if not bin_path.is_file():
+        return result
+    raw = np.fromfile(bin_path, dtype="<f8")
+    if raw.size == 0 or raw.size % 2561 != 0:
+        result["error"] = f"depth64.bin has {raw.size} float64 values, expected multiple of 2561"
+        return result
+    drows = raw.reshape(-1, 2561)
+    dstamps = drows[:, 0]
+    vae_in = vae_session.get_inputs()[0].name
+    obs_off = int(layout["fields"]["obs"]["offset"])
+    depth_off = obs_off + PROPRIO_DIM + LOCAL_DIM
+    seen = {}
+    diffs = []
+    cosines = []
+    for i in range(len(rows)):
+        stamp = float(depth_stamps[i])
+        if stamp <= 0.0 or stamp in seen:
+            continue
+        j = int(np.argmin(np.abs(dstamps - stamp)))
+        dt = abs(float(dstamps[j]) - stamp)
+        if dt > tol_s:
+            seen[stamp] = None
+            continue
+        depth = drows[j, 1:].astype(np.float32).reshape(1, 1, 40, 64)
+        feat = vae_session.run(None, {vae_in: depth})[0].reshape(-1).astype(np.float64)
+        obs_emb = rows[i, depth_off:depth_off + DEPTH_DIM].astype(np.float64)
+        diff = np.abs(feat - obs_emb)
+        cos = float(np.dot(feat, obs_emb) / (np.linalg.norm(feat) * np.linalg.norm(obs_emb) + 1e-12))
+        rec = {
+            "trace_index": i,
+            "depth_stamp": stamp,
+            "stamp_delta_s": dt,
+            "max_abs_diff": float(diff.max()),
+            "mean_abs_diff": float(diff.mean()),
+            "cosine": cos,
+        }
+        seen[stamp] = rec
+        diffs.append(float(diff.max()))
+        cosines.append(cos)
+        result["rows"].append(rec)
+        result["matched"] += 1
+    if diffs:
+        result["max_abs_diff_median"] = float(np.median(diffs))
+        result["max_abs_diff_max"] = float(np.max(diffs))
+        result["cosine_min"] = float(np.min(cosines))
+    return result
 
 
 def depth_embedding_check(
@@ -325,6 +386,7 @@ def main() -> int:
     obs = field("obs").astype(np.float32)
     if obs.shape[1] != OBS_DIM:
         raise SystemExit(f"trace obs width {obs.shape[1]} != {OBS_DIM}")
+    obs_input = obs  # float32, exactly the width the ONNX policy expects
 
     session_meta = {}
     meta_path = session / "session_meta.json"
@@ -351,7 +413,7 @@ def main() -> int:
     for i in range(n):
         hh = h_in[i].reshape(1, 1, 512)
         cc = c_in[i].reshape(1, 1, 512)
-        out = policy.run(None, {"obs": obs[i:i + 1], "h_in": hh, "c_in": cc})
+        out = policy.run(None, {"obs": obs_input[i:i + 1], "h_in": hh, "c_in": cc})
         raw_pred[i] = np.asarray(out[0], dtype=np.float64).reshape(3)
         h_out[i] = np.asarray(out[1], dtype=np.float32).reshape(-1)
         c_out[i] = np.asarray(out[2], dtype=np.float32).reshape(-1)
@@ -380,9 +442,14 @@ def main() -> int:
     if args.depth_check:
         try:
             vae = ort.InferenceSession(str(models_dir / "vae_encoder.onnx"), providers=["CPUExecutionProvider"])
-            depth_result = depth_embedding_check(
-                session, rows, layout, depth_stamps, params, session_meta, vae, args.depth_match_tol
-            )
+            if (session / "trace" / "depth64.bin").is_file():
+                depth_result = depth64_embedding_check(
+                    session, rows, layout, depth_stamps, vae, args.depth_match_tol
+                )
+            else:
+                depth_result = depth_embedding_check(
+                    session, rows, layout, depth_stamps, params, session_meta, vae, args.depth_match_tol
+                )
         except Exception as exc:  # noqa: BLE001
             depth_result = {"available": False, "error": str(exc)}
 
