@@ -50,7 +50,7 @@ from rclpy.node import Node
 from rclpy.time import Time
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Image
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Float32MultiArray, String
 
 try:  # installed package layout
     from rl_nav_controller.path_obs import (
@@ -224,6 +224,14 @@ class PathAwareController(Node):
         self.policy_cmd_topic = str(
             self.declare_parameter("policy_cmd_topic", "/path_aware/policy_cmd").value
         ).strip()
+        # Optional per-tick policy trace for offline reproduction (see sru_ws/replay_pathaware.py).
+        # Empty string disables publishing. Payload is a fixed-length Float32MultiArray:
+        #   7 header + raw_action 3 + cmd_pre_lowpass 3 + published_cmd 3 + h_in 512 + c_in 512 + obs 2596
+        # header = [wall_sec, segment_id, s_track, distance_to_path, dist_goal,
+        #           depth_stamp_sec, trace_step]
+        self.trace_topic = str(
+            self.declare_parameter("trace_topic", "/path_aware/trace").value
+        ).strip()
 
         self.auto_unlock_bridge = _as_bool(self.declare_parameter("auto_unlock_bridge", True).value)
         self.debug_log = _as_bool(self.declare_parameter("debug_log", False).value)
@@ -274,6 +282,8 @@ class PathAwareController(Node):
 
         self.depth_image = None
         self.last_depth_time = None
+        self.last_depth_stamp = None
+        self.trace_step = 0
         self.last_control_time = 0.0
 
         self.raw_path_w = None  # planner points in world, terrain-surface z
@@ -301,6 +311,9 @@ class PathAwareController(Node):
         self.cmd_vel_pub = self.create_publisher(Twist, self.cmd_vel_topic, 10)
         self.policy_cmd_pub = (
             self.create_publisher(Twist, self.policy_cmd_topic, 10) if self.policy_cmd_topic else None
+        )
+        self.trace_pub = (
+            self.create_publisher(Float32MultiArray, self.trace_topic, 10) if self.trace_topic else None
         )
         self.status_pub = self.create_publisher(String, self.status_topic, 10)
         self.start_navi_pub = self.create_publisher(Bool, self.start_navi_topic, 10)
@@ -604,6 +617,7 @@ class PathAwareController(Node):
 
     def depth_callback(self, msg: Image) -> None:
         self.last_depth_time = time.monotonic()
+        self.last_depth_stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
         if self.state == NavState.ERROR and self.error_msg == "camera_lost" and self.path_builder.has_path:
             self.set_state(NavState.RUNNING, reason="camera depth recovered")
 
@@ -686,6 +700,8 @@ class PathAwareController(Node):
             {self._obs_name: obs[np.newaxis].astype(np.float32), self._h_name: self._h, self._c_name: self._c},
         )
         raw_action = np.asarray(actions[0], dtype=np.float64).reshape(3)
+        h_in = np.asarray(self._h, dtype=np.float32).copy()
+        c_in = np.asarray(self._c, dtype=np.float32).copy()
         self._h = np.asarray(actions[1], dtype=np.float32)
         self._c = np.asarray(actions[2], dtype=np.float32)
         self.last_action = raw_action
@@ -710,6 +726,32 @@ class PathAwareController(Node):
         else:
             self._deadband_on[:] = False
         self._publish_cmd(self.prev_cmd)
+        if self.trace_pub is not None:
+            header = np.array(
+                [
+                    time.time(),
+                    float(self.segment_id),
+                    float(step.s_track),
+                    float(step.distance_to_path),
+                    float(dist_goal),
+                    float(self.last_depth_stamp if self.last_depth_stamp is not None else 0.0),
+                    float(self.trace_step),
+                ],
+                dtype=np.float32,
+            )
+            payload = np.concatenate(
+                [
+                    header,
+                    raw_action.astype(np.float32),
+                    cmd.astype(np.float32),
+                    self.prev_cmd.astype(np.float32),
+                    h_in.reshape(-1),
+                    c_in.reshape(-1),
+                    obs.astype(np.float32).reshape(-1),
+                ]
+            ).astype(np.float32)
+            self.trace_pub.publish(Float32MultiArray(data=payload.tolist()))
+            self.trace_step += 1
         if self.debug_log:
             self.get_logger().info(
                 f"[PathAware] cmd vx={self.prev_cmd[0]:+.2f} vy={self.prev_cmd[1]:+.2f} "

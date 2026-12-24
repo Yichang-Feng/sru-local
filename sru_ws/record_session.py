@@ -16,6 +16,8 @@ Output (under ``--dir``, default ``~/nav_logs``)::
         paths/path_XXX.json raw /global_path points + world<-frame TF at receipt
         depth_raw/depth_XXXXXX.raw   raw Image.data (no processing)
         depth_raw/index.csv stamp/size/encoding/step of every saved frame
+        trace/trace.bin     per-policy-tick Float32MultiArray payloads from /path_aware/trace
+        trace/trace_layout.json field layout of trace.bin (for replay_pathaware.py)
         camera_info.json    first CameraInfo of the depth stream
         controller_params.yaml  ros2 param dump of the controller (best effort)
         session_meta.json   args, topics, policy_meta, TF snapshot, counts, start/end
@@ -48,6 +50,7 @@ import os
 import subprocess
 import time
 
+import numpy as np
 import rclpy
 import tf2_ros
 from geometry_msgs.msg import PoseStamped, Twist
@@ -57,9 +60,27 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image, Imu
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Float32MultiArray, String
 
-SCHEMA_VERSION = "3.1"
+SCHEMA_VERSION = "3.2"
+
+# Per-tick policy trace published by rl_nav_controller_pathaware on `/path_aware/trace`
+# (Float32MultiArray, fixed layout; see rl_nav_controller_pathaware.py and sru_ws/replay_pathaware.py):
+#   7 header + raw_action 3 + cmd_pre_lowpass 3 + published_cmd 3 + h_in 512 + c_in 512 + obs 2596
+TRACE_HEADER_FIELDS = [
+    "wall_sec", "segment_id", "s_track", "distance_to_path", "dist_goal",
+    "depth_stamp", "trace_step",
+]
+TRACE_FIELDS = [
+    ("header", 7),
+    ("raw_action", 3),
+    ("cmd_pre_lowpass", 3),
+    ("published_cmd", 3),
+    ("h_in", 512),
+    ("c_in", 512),
+    ("obs", 2596),
+]
+TRACE_TOTAL_FLOATS = sum(n for _, n in TRACE_FIELDS)
 
 CAMERA_DEFAULTS = {
     "realsense": {
@@ -119,6 +140,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cmd-topic", default="/cmd_vel")
     parser.add_argument("--raw-cmd-topic", default="/path_aware/policy_cmd",
                         help="pre-low-pass policy command (published by rl_nav_controller_pathaware); "
+                             "empty string disables")
+    parser.add_argument("--trace-topic", default="/path_aware/trace",
+                        help="per-tick Float32MultiArray policy trace (path-aware controller); "
                              "empty string disables")
     parser.add_argument("--imu-topic", default="/livox/imu")
     parser.add_argument("--no-imu", action="store_true")
@@ -197,10 +221,50 @@ class SessionRecorder(Node):
         self.session_dir = os.path.join(base_dir, self.session_name)
         self.path_dir = os.path.join(self.session_dir, "paths")
         self.depth_dir = os.path.join(self.session_dir, "depth_raw")
+        self.trace_dir = os.path.join(self.session_dir, "trace")
         for directory in (self.session_dir, self.path_dir):
             os.makedirs(directory, exist_ok=True)
         if self.depth_enabled:
             os.makedirs(self.depth_dir, exist_ok=True)
+        self.trace_enabled = bool(args.trace_topic)
+        self.trace_file = None
+        self.trace_index = 0
+        self.trace_bad_len = 0
+        if self.trace_enabled:
+            os.makedirs(self.trace_dir, exist_ok=True)
+            self.trace_file = open(os.path.join(self.trace_dir, "trace.bin"), "wb")
+            offsets = {}
+            offset = 0
+            for name, count in TRACE_FIELDS:
+                offsets[name] = {"offset": offset, "count": count}
+                offset += count
+            layout = {
+                "version": 1,
+                "dtype": "float32",
+                "endian": "little",
+                "total_floats": TRACE_TOTAL_FLOATS,
+                "header_fields": TRACE_HEADER_FIELDS,
+                "fields": offsets,
+                "obs_layout": {
+                    "proprio": [0, 12],
+                    "target_path_local": [12, 36],
+                    "depth_image": [36, 2596],
+                },
+                "header_layout": {
+                    "wall_sec": 0, "segment_id": 1, "s_track": 2,
+                    "distance_to_path": 3, "dist_goal": 4,
+                    "depth_stamp": 5, "trace_step": 6,
+                },
+                "notes": [
+                    "one row per policy inference tick (5 Hz, Float32MultiArray data order)",
+                    "raw_action is pre-tanh policy output",
+                    "cmd_pre_lowpass is tanh(raw)*[1.5,1,1] after min/max vx clamps",
+                    "published_cmd is after low-pass and goal-radius deadband",
+                    "h_in/c_in are the hidden states fed to that inference step",
+                ],
+            }
+            with open(os.path.join(self.trace_dir, "trace_layout.json"), "w", encoding="utf-8") as handle:
+                json.dump(layout, handle, indent=2)
         self._update_latest_link(base_dir)
 
         self.trajectory_file = open(os.path.join(self.session_dir, "trajectory.csv"), "w", newline="", encoding="utf-8")
@@ -249,6 +313,10 @@ class SessionRecorder(Node):
         self.create_subscription(Twist, args.cmd_topic, self.on_cmd, 50)
         if args.raw_cmd_topic:
             self.create_subscription(Twist, args.raw_cmd_topic, self.on_raw_cmd, 50)
+        if self.trace_enabled:
+            self.create_subscription(
+                Float32MultiArray, args.trace_topic, self.on_trace, 50
+            )
         self.create_subscription(Path, args.path_topic, self.on_path, 10)
         self.create_subscription(String, args.status_topic, self.on_status, 10)
         self.create_subscription(
@@ -341,6 +409,22 @@ class SessionRecorder(Node):
 
     def on_raw_cmd(self, msg: Twist) -> None:
         self.raw_cmd = (msg.linear.x, msg.linear.y, msg.angular.z)
+
+    def on_trace(self, msg: Float32MultiArray) -> None:
+        if self.trace_file is None:
+            return
+        data = np.asarray(msg.data, dtype=np.float32)
+        if data.size != TRACE_TOTAL_FLOATS:
+            self.trace_bad_len += 1
+            if self.trace_bad_len <= 3:
+                self.get_logger().warn(
+                    f"[recorder] trace payload has {data.size} floats, expected {TRACE_TOTAL_FLOATS}; skipped"
+                )
+            return
+        self.trace_file.write(data.astype("<f4", copy=False).tobytes())
+        self.trace_index += 1
+        if self.trace_index % 10 == 0:
+            self.trace_file.flush()
 
     def on_status(self, msg: String) -> None:
         self.nav_state = msg.data
@@ -563,6 +647,12 @@ class SessionRecorder(Node):
                 self.depth_index_file.close()
             except Exception:  # noqa: BLE001
                 pass
+        if self.trace_file is not None:
+            try:
+                self.trace_file.flush()
+                self.trace_file.close()
+            except Exception:  # noqa: BLE001
+                pass
         meta = {
             "schema_version": SCHEMA_VERSION,
             "session": self.session_name,
@@ -578,11 +668,14 @@ class SessionRecorder(Node):
             "depth_frames": self.depth_index,
             "depth_bytes": self.depth_bytes,
             "depth_budget_hit": self.depth_budget_hit,
+            "trace_frames": self.trace_index,
+            "trace_bad_length": self.trace_bad_len,
             "args": vars(self.args),
             "topics": {
                 "odom": "/lio/robo/odom",
                 "cmd": self.args.cmd_topic,
                 "raw_cmd": self.args.raw_cmd_topic,
+                "trace": self.args.trace_topic if self.trace_enabled else "",
                 "path": self.args.path_topic,
                 "status": self.args.status_topic,
                 "goal": self.args.goal_topic,
@@ -599,6 +692,7 @@ class SessionRecorder(Node):
                 "trajectory.csv: odom twist is as published (Super-LIO: odom/world frame)",
                 "goal_dist / path_dist_to_end are 2D/3D distances in the odom (world) frame",
                 "raw_cmd is the pre-low-pass policy command from /path_aware/policy_cmd",
+                "trace/trace.bin is per-tick Float32MultiArray from /path_aware/trace; see trace_layout.json",
                 "depth_raw/*.raw is Image.data verbatim; index.csv gives width/height/encoding/step",
                 "no image processing was done on the robot",
             ],
@@ -607,7 +701,8 @@ class SessionRecorder(Node):
             json.dump(meta, handle, indent=2)
         self.get_logger().info(
             f"[recorder] done: {self.frame_idx} rows, {self.path_index + 1} paths, "
-            f"{self.depth_index} depth frames ({self.depth_bytes / 1024**2:.0f} MB) -> {self.session_dir}"
+            f"{self.depth_index} depth frames ({self.depth_bytes / 1024**2:.0f} MB), "
+            f"{self.trace_index} trace steps -> {self.session_dir}"
         )
 
     def read_policy_meta(self):
