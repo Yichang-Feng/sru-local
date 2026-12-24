@@ -18,7 +18,7 @@ colcon build --packages-select rl_nav_controller --symlink-install
 ```bash
 cd ~/sru-local
 ./sru_ws/record_pathaware.sh blocker_left_wall_run1 --duration 120 --note "blocker near left wall"
-# 默认轻量模式：不订阅 15Hz 全分辨率深度、不订阅 IMU，只录轨迹 + 5Hz policy trace + 64x40 depth64；
+# 默认轻量模式：原始深度 1 Hz、不订阅 IMU，轨迹 + 5 Hz policy trace 全量；
 # 数据写到 ~/nav_logs/session_*_blocker_left_wall_run1/
 ```
 
@@ -27,9 +27,7 @@ cd ~/sru-local
 - `trajectory.csv`：5 Hz 机器人位姿/里程计 twist/`/cmd_vel`/`/path_aware/policy_cmd`/状态/路径/深度指针
 - `trace/trace.bin` + `trace_layout.json`：每个 5 Hz 策略步的 `obs(2596)`、`h_in/c_in`、`raw_action`、
   低通前/发布后的速度指令、`s_track`、`distance_to_path`、`dist_goal`、`depth_stamp`
-- `trace/depth64.bin`：按策略步对齐的 64x40 处理后深度（`/path_aware/depth64`，约 100 KB/s，轻量）
-- `depth_raw/*.raw` + `index.csv`：可选的全分辨率原始 RealSense 深度字节；默认关闭（`--depth-hz 0`），
-  需要时加 `--depth-hz 1` 才订阅/录制
+- `depth_raw/*.raw` + `index.csv`：原始 RealSense 深度字节，默认 1 Hz 低频录制（约 0.6 MB/s；15 Hz 为约 9 MB/s）
 - `paths/path_XXX.json`：每条 `/global_path` 的点与 `world<-frame` 逆变换
 - `controller_params.yaml` / `session_meta.json`：实机节点参数与部署 `policy_meta.json`
 

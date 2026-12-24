@@ -233,11 +233,6 @@ class PathAwareController(Node):
         self.trace_topic = str(
             self.declare_parameter("trace_topic", "/path_aware/trace").value
         ).strip()
-        # Optional low-res (64x40) processed depth stream for recording/trace diagnostics:
-        # Float64MultiArray [depth_stamp_sec, 2560 float32-cast-to-float64 depth values].
-        self.depth64_topic = str(
-            self.declare_parameter("depth64_topic", "/path_aware/depth64").value
-        ).strip()
 
         self.auto_unlock_bridge = _as_bool(self.declare_parameter("auto_unlock_bridge", True).value)
         self.debug_log = _as_bool(self.declare_parameter("debug_log", False).value)
@@ -320,9 +315,6 @@ class PathAwareController(Node):
         )
         self.trace_pub = (
             self.create_publisher(Float64MultiArray, self.trace_topic, 10) if self.trace_topic else None
-        )
-        self.depth64_pub = (
-            self.create_publisher(Float64MultiArray, self.depth64_topic, 10) if self.depth64_topic else None
         )
         self.status_pub = self.create_publisher(String, self.status_topic, 10)
         self.start_navi_pub = self.create_publisher(Bool, self.start_navi_topic, 10)
@@ -761,21 +753,6 @@ class PathAwareController(Node):
             ).astype(np.float64)
             self.trace_pub.publish(Float64MultiArray(data=payload.tolist()))
             self.trace_step += 1
-        if (
-            self.depth64_pub is not None
-            and self.depth64_pub.get_subscription_count() > 0
-            and self.depth_image is not None
-        ):
-            depth_payload = np.concatenate(
-                [
-                    np.array(
-                        [float(self.last_depth_stamp if self.last_depth_stamp is not None else 0.0)],
-                        dtype=np.float64,
-                    ),
-                    np.asarray(self.depth_image, dtype=np.float32).reshape(-1).astype(np.float64),
-                ]
-            )
-            self.depth64_pub.publish(Float64MultiArray(data=depth_payload.tolist()))
         if self.debug_log:
             self.get_logger().info(
                 f"[PathAware] cmd vx={self.prev_cmd[0]:+.2f} vy={self.prev_cmd[1]:+.2f} "

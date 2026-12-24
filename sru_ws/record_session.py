@@ -18,7 +18,7 @@ Output (under ``--dir``, default ``~/nav_logs``)::
         depth_raw/index.csv stamp/size/encoding/step of every saved frame
         trace/trace.bin     per-policy-tick Float64MultiArray payloads from /path_aware/trace
         trace/trace_layout.json field layout of trace.bin (for replay_pathaware.py)
-        trace/depth64.bin   轻量逐拍 64x40 处理后深度（Float64MultiArray [depth_stamp, 2560]）
+
         camera_info.json    first CameraInfo of the depth stream
         controller_params.yaml  ros2 param dump of the controller (best effort)
         session_meta.json   args, topics, policy_meta, TF snapshot, counts, start/end
@@ -145,9 +145,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--trace-topic", default="/path_aware/trace",
                         help="per-tick Float64MultiArray policy trace (path-aware controller); "
                              "empty string disables")
-    parser.add_argument("--depth64-topic", default="/path_aware/depth64",
-                        help="per-tick 64x40 processed depth Float64MultiArray (lightweight depth); "
-                             "empty string disables")
+    parser.add_argument("--depth64-topic", default="",
+                        help="optional per-tick 64x40 processed depth topic (disabled by default)")
     parser.add_argument("--imu-topic", default="/livox/imu")
     parser.add_argument("--no-imu", action="store_true")
     parser.add_argument("--no-depth", action="store_true", help="parameters only, no raw depth")

@@ -13,13 +13,12 @@ if [ -f "$REPO_ROOT/go2w_nav_ros2_ws/install/setup.bash" ]; then
   source "$REPO_ROOT/go2w_nav_ros2_ws/install/setup.bash"
 fi
 
-# 轻量默认：不订阅 15 Hz 全分辨率原始深度（--depth-hz 0），不订阅 /livox/imu（--no-imu）；
-# 策略输入所需的 64x40 处理后深度由节点 /path_aware/depth64 以 5 Hz 随 trace 一起录制
-# （约 100 KB/s，仍可完整复现策略并校验 VAE embedding）。
-# 如果确实要保存全分辨率原始深度，可额外传： --depth-hz 1 （或 2/5/15）
+# 直接录制原始 RealSense 深度，但限频到 1 Hz（~0.6 MB/s，原 15 Hz 为 ~9 MB/s）；
+# 不订阅 /livox/imu（--no-imu）；策略逐拍 trace 仍为 5 Hz Float64（~145 KB/s，不依赖深度图像）。
+# 想更省可加 --depth-hz 0.5；无订阅时节点不发布 trace。
 exec python3 "$SCRIPT_DIR/record_session.py" \
   --camera realsense \
-  --depth-hz 0 \
+  --depth-hz 1 \
   --no-imu \
   --depth-budget-gb 4 \
   "$@"

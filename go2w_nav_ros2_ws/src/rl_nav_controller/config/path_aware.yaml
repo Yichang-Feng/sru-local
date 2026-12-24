@@ -71,8 +71,6 @@ rl_nav_controller:
     policy_cmd_topic: /path_aware/policy_cmd
     # 逐拍策略 trace（Float64MultiArray，供 sru_ws/replay_pathaware.py 离线复现）；空串关闭
     trace_topic: /path_aware/trace
-    # 逐拍 64x40 处理后深度（Float64MultiArray，供轻量录制/深度校验）；空串关闭
-    depth64_topic: /path_aware/depth64
     auto_unlock_bridge: true
     # 每秒打印一行 cmd / 里程计速度 / s_track / d_path，上车调参时打开
     debug_log: false
