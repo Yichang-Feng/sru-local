@@ -4,7 +4,7 @@
 #   cd ~/sru-local
 #   ./sru_ws/record_pathaware.sh test_run1 --duration 120 --note "blocker near wall"
 # 结束后数据在 ~/nav_logs/session_<时间>_test_run1/（latest 符号链接指向同目录）。
-set -euo pipefail
+set -eo pipefail  # ROS setup.bash is not nounset-safe
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
