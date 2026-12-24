@@ -11,6 +11,8 @@ colcon build --packages-select rl_nav_controller --symlink-install
 ```
 
 启动 `path_aware.launch.py`（默认已发布 `/path_aware/trace`；确认 `trace_topic:=/path_aware/trace`）。
+**深度话题要和录制脚本一致**：机载 RealSense 当前实际话题通常是 `/camera/camera/depth/image_rect_raw`，
+先 `ros2 topic list | grep depth` 确认；不一致时加 `depth_topic:=<实际深度话题>`。
 然后另开终端录制：
 
 ```bash
