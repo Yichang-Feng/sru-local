@@ -31,8 +31,10 @@ cd ~/sru-local
 ## 2. 离线复现（开发机或机载均可，不需要 ROS）
 
 ```bash
-# 用回放脚本自带环境（机载若系统 python 没有 onnxruntime/cv2，先 source setup_sru 的 PYTHONPATH）
-python3 ~/sru-local/sru_ws/replay_pathaware.py ~/nav_logs/latest --out /tmp/replay_run1
+# 机载（系统 python 的 onnxruntime/cv2 在 ~/.local/lib/sru-local-python）：
+source /opt/ros/humble/setup.bash
+export PYTHONPATH="$PYTHONPATH:$HOME/.local/lib/sru-local-python"
+/usr/bin/python3 ~/sru-local/sru_ws/replay_pathaware.py ~/nav_logs/latest --out /tmp/replay_run1
 
 # 开发机：
 ~/miniforge3/envs/sru-pathaware/bin/python ~/sru-local/sru_ws/replay_pathaware.py \
