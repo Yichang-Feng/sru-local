@@ -54,6 +54,9 @@ rl_nav_controller:
     # 2026-12-21+ 策略是非倒车动作空间 vx = 1.5*max(tanh(a_vx),0)：默认 0.0 在低通前后都把 vx 截到 >=0；
     # 设成负值（如 -1.5）可恢复旧的可倒车指令范围用于老 checkpoint / A-B 对照。
     min_forward_velocity: 0.0
+    # 前进速度上限 (m/s，<=0 关闭)。训练空间上限 1.5 m/s，实机实测巡航偏快、绕障反应距离不足；
+    # 0.8 m/s 对齐 sru-local 旧部署单点 A/B 的 ~0.75 m/s 实际均速和 rl_sar 手动爬楼 0.8 m/s 的节奏。
+    max_forward_speed: 0.8
     # 输出死区：到点附近策略仍会给几 cm/s 的小速度，底盘会前后晃。
     # 任一分量低于阈值就发 0，直到超过 cmd_deadband_exit 倍阈值才放行（滞环）。0 = 关闭该轴。
     # 只在离目标 cmd_deadband_radius 以内生效（<=0 = 全程生效），正常沿路径行驶不受影响。

@@ -196,6 +196,15 @@ class PathAwareController(Node):
         self.min_forward_velocity = float(
             self.declare_parameter("min_forward_velocity", 0.0).value
         )
+        # Forward speed cap (m/s, <=0 disables). The policy was trained with a 1.5 m/s vx range
+        # but on the real Go2W that cruises at ~1.0-1.3 m/s, which leaves too little time for the
+        # front-only depth to react before/while detouring. 0.8 m/s matches the proven old deploy
+        # operating point (3 m straight A/B runs averaged 0.73-0.78 m/s at a 1.5 m/s ceiling) and
+        # the rl_sar low-level's manual 0.8 m/s stair-climbing pace. Clamped before and after the
+        # low-pass filter and on the filter state, like min_forward_velocity.
+        self.max_forward_speed = float(
+            self.declare_parameter("max_forward_speed", 0.8).value
+        )
 
         # Output deadband, active only within `cmd_deadband_radius` of the goal. Near the goal the
         # policy keeps emitting a few cm/s (it was trained with the episode ending there, never
@@ -684,13 +693,18 @@ class PathAwareController(Node):
         cmd = np.tanh(raw_action) * ACTION_SCALE
         # Training action space (2026-12-21): vx is forward-only. Clamp here exactly like the
         # training PerceptiveNavigationSE2Action (nonnegative_vx / min_forward_velocity), then
-        # also clamp the low-pass output and state below.
+        # also clamp the low-pass output and state below. The deployment speed cap
+        # (`max_forward_speed`, default 0.8 m/s) is applied identically at both ends of the filter.
         cmd[0] = max(cmd[0], self.min_forward_velocity)
+        if self.max_forward_speed > 0.0:
+            cmd[0] = min(cmd[0], self.max_forward_speed)
         if self.policy_cmd_pub is not None:
             self.policy_cmd_pub.publish(_make_twist(cmd))
         alpha = np.array([self.alpha_vx, self.alpha_vy, self.alpha_wz], dtype=np.float64)
         self.prev_cmd = alpha * self.prev_cmd + (1.0 - alpha) * cmd
         self.prev_cmd[0] = max(self.prev_cmd[0], self.min_forward_velocity)
+        if self.max_forward_speed > 0.0:
+            self.prev_cmd[0] = min(self.prev_cmd[0], self.max_forward_speed)
         if self.cmd_deadband_radius <= 0.0 or dist_goal <= self.cmd_deadband_radius:
             self.prev_cmd = self._apply_deadband(self.prev_cmd)
         else:
