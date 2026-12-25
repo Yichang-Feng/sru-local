@@ -78,6 +78,8 @@ def generate_launch_description():
         arg('depth_topic', '/camera/depth/image_rect_raw', '深度图话题'),
         arg('min_depth', '0.15', '最小有效深度 (m)'),
         arg('max_depth', '10.0', '最大有效深度 (m)'),
+        arg('vae_encoder', 'vae_encoder.onnx',
+            '深度 VAE 编码器 ONNX（deployment_policies 下文件名或绝对路径；A/B 可设 vae_realsense_3.onnx）'),
 
         # 平地自适应前瞻
         arg('enable_adaptive_lookahead', 'true', '启用动态前瞻'),
@@ -189,6 +191,7 @@ def generate_launch_description():
         name='navigation_policy_node',
         output='screen',
         parameters=[parameters],
+        arguments=['--vae-path', LaunchConfiguration('vae_encoder')],
         # 不要再传 --segment-arrive-threshold：那个 argparse 参数以前是用来绕开
         # 「--arrive-threshold 默认 0.45 覆盖 ROS 参数」的 bug；该 bug 已修好，
         # ROS 参数 segment_arrive_threshold 现在是唯一来源。

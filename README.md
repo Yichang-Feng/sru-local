@@ -48,7 +48,12 @@ SRU_BUILD_WS=$HOME/sru-local ./sru_ws/start_global_sru.sh
 如果该工作空间里还没有 `rl_nav_controller` 的安装产物，会自动执行
 `colcon build --packages-select rl_nav_controller --symlink-install`。
 强制重编：`SRU_BUILD=1 SRU_BUILD_WS=$HOME/sru-local ./sru_ws/start_global_sru.sh`。
-常用覆盖参数：`depth_topic:=...`、`report_failure:=true`、`backward_velocity_limit:=0.1`、`lateral_velocity_scale:=0.2`、`angular_velocity_scale:=0.3`、`lateral_velocity_limit:=0.0`、`angular_velocity_limit:=0.0`、`odom_twist_frame:=world`（仅在旧版 Super-LIO 发布 world 系 twist 时使用）。
+常用覆盖参数：`depth_topic:=...`、`report_failure:=true`、`backward_velocity_limit:=0.1`、`lateral_velocity_scale:=0.2`、`angular_velocity_scale:=0.3`、`lateral_velocity_limit:=0.0`、`angular_velocity_limit:=0.0`、`odom_twist_frame:=world`（仅在旧版 Super-LIO 发布 world 系 twist 时使用）、`vae_encoder:=vae_realsense_3.onnx`（深度编码器 A/B，默认 `vae_encoder.onnx`）。
+
+深度编码器切换：`deployment_policies/` 下默认使用 `vae_encoder.onnx`（`vae_pretrain_new.pth` 导出）；deploy 分支同时附带上游 RealSense
+fine-tune 权重导出的 `vae_realsense_3.onnx`，启动时加 `vae_encoder:=vae_realsense_3.onnx` 即切换（默认不启用）。该权重的 latent
+空间与当前 `nav_policy.onnx` 不兼容（2026-12-25 离线对比报告：单步反事实 raw action MAE 1.51、闭环 cmd 差 0.24 m/s），仅供实机验证；
+它按 RealSense 4 m 量程训练，如需匹配其输入域可同时加 `max_depth:=4.0`（默认仍为 10.0）。实机验证后回退：去掉 `vae_encoder` 参数或设回 `vae_encoder.onnx`。
 
 ### 默认参数（按默认编译部署即为当前实测最佳组合）
 
@@ -67,6 +72,7 @@ SRU_BUILD_WS=$HOME/sru-local ./sru_ws/start_global_sru.sh
 | `terminal_align_enter_dist` / `terminal_align_abort_dist` / `terminal_align_lever_arm` | 0.50 / 0.60 / 0.55 m |
 | `terminal_heading_tol` | 0.26 rad |
 | `min_depth` / `max_depth` | 0.15 m / 10.0 m |
+| `vae_encoder` | `vae_encoder.onnx`（deploy 另附 `vae_realsense_3.onnx`，可用 `vae_encoder:=vae_realsense_3.onnx` 切换） |
 | `odom_twist_frame` | `base`（Super-LIO twist 为 child/base 系，直接透传） |
 | `door_speed_boost` | 0.0 |
 | `report_failure` | `true` |

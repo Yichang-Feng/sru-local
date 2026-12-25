@@ -129,6 +129,9 @@ def generate_launch_description():
         description='SRU 启动后多久仍未收到任何深度帧即上报 ERROR (s)')
     min_depth_arg = DeclareLaunchArgument('min_depth', default_value='0.15', description='最小有效深度 (m)')
     max_depth_arg = DeclareLaunchArgument('max_depth', default_value='10.0', description='最大有效深度 (m)')
+    vae_encoder_arg = DeclareLaunchArgument(
+        'vae_encoder', default_value='vae_encoder.onnx',
+        description='深度 VAE 编码器 ONNX（deployment_policies 下文件名或绝对路径；A/B 可设 vae_realsense_3.onnx）')
     auto_unlock_bridge_arg = DeclareLaunchArgument(
         'auto_unlock_bridge', default_value='true',
         description='首次收到里程计后置 /startNavi=True（不自动打开 /motion_enabled，需 START/A 放行）；退出时恢复 False')
@@ -267,6 +270,7 @@ def generate_launch_description():
             'cloud_door_lookahead': PythonExpression(
                 ["float('", LaunchConfiguration('cloud_door_lookahead'), "')"]),
         }],
+        arguments=['--vae-path', LaunchConfiguration('vae_encoder')],
         remappings=[
             ('/path_manager/path_manager_ros/nav_vel', LaunchConfiguration('cmd_vel_topic')),
             ('/dlio/odom_node/odom', LaunchConfiguration('odom_topic')),
@@ -301,6 +305,7 @@ def generate_launch_description():
         startup_depth_timeout_arg,
         min_depth_arg,
         max_depth_arg,
+        vae_encoder_arg,
         auto_unlock_bridge_arg,
         lookahead_distance_arg,
         enable_adaptive_lookahead_arg,
