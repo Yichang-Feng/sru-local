@@ -78,8 +78,8 @@ def generate_launch_description():
         arg('depth_topic', '/camera/depth/image_rect_raw', '深度图话题'),
         arg('min_depth', '0.15', '最小有效深度 (m)'),
         arg('max_depth', '10.0', '最大有效深度 (m)'),
-        arg('vae_encoder', 'vae_encoder.onnx',
-            '深度 VAE 编码器 ONNX（deployment_policies 下文件名或绝对路径；A/B 可设 vae_realsense_3.onnx）'),
+        arg('vae_encoder', 'vae_realsense_3.onnx',
+            '深度 VAE 编码器 ONNX（deployment_policies 下文件名或绝对路径；默认 vae_realsense_3.onnx，回退旧版设 vae_encoder.onnx）'),
 
         # 平地自适应前瞻
         arg('enable_adaptive_lookahead', 'true', '启用动态前瞻'),

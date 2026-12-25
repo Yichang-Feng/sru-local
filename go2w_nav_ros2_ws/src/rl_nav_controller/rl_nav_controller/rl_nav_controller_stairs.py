@@ -788,7 +788,7 @@ def main(args=None):
     parser.add_argument('--policy-path', type=str, default=None, help='Path to custom nav_policy.onnx')
     parser.add_argument('--vae-path', type=str, default=None,
                         help='Depth VAE encoder .onnx filename or path '
-                             '(default: deployment_policies/vae_encoder.onnx)')
+                             '(default: deployment_policies/vae_realsense_3.onnx)')
     # Legacy alias. Must default to None: a non-None default silently overrides
     # the ROS parameter ``segment_arrive_threshold`` (see the elif below), which
     # is how ``-p segment_arrive_threshold:=X`` used to be ignored.
@@ -864,7 +864,7 @@ def main(args=None):
             if not os.path.isfile(preprocess_model_path) and os.path.isfile(requested_vae):
                 preprocess_model_path = os.path.abspath(requested_vae)
     else:
-        preprocess_model_path = os.path.join(pkg_path, 'deployment_policies', 'vae_encoder.onnx')
+        preprocess_model_path = os.path.join(pkg_path, 'deployment_policies', 'vae_realsense_3.onnx')
     if not os.path.isfile(preprocess_model_path):
         pkg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
         if known_args.vae_path:
@@ -872,7 +872,7 @@ def main(args=None):
                 pkg_path, 'deployment_policies',
                 os.path.basename(os.path.expanduser(known_args.vae_path)))
         else:
-            preprocess_model_path = os.path.join(pkg_path, 'deployment_policies', 'vae_encoder.onnx')
+            preprocess_model_path = os.path.join(pkg_path, 'deployment_policies', 'vae_realsense_3.onnx')
     if not os.path.isfile(preprocess_model_path):
         raise FileNotFoundError(f'VAE encoder ONNX not found: {preprocess_model_path}')
     print(f'\033[92m[rl_nav_controller_stairs] VAE encoder: {preprocess_model_path}\033[0m')

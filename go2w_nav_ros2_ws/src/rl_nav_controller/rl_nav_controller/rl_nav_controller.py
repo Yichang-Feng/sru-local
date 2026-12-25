@@ -3427,7 +3427,7 @@ def main(args=None):
 
     pkg_name = 'rl_nav_controller'
     pkg_path = get_package_share_directory(pkg_name)
-    preprocess_model_path = os.path.join(pkg_path, 'deployment_policies', 'vae_encoder.onnx')
+    preprocess_model_path = os.path.join(pkg_path, 'deployment_policies', 'vae_realsense_3.onnx')
     
     if known_args.policy_path:
         policy_model_path = os.path.expanduser(known_args.policy_path)

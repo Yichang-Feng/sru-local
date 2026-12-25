@@ -3208,10 +3208,10 @@ def main(args=None):
     except Exception:
         pkg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
-    preprocess_model_path = os.path.join(pkg_path, 'deployment_policies', 'vae_encoder.onnx')
+    preprocess_model_path = os.path.join(pkg_path, 'deployment_policies', 'vae_realsense_3.onnx')
     if not os.path.isfile(preprocess_model_path):
         pkg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-        preprocess_model_path = os.path.join(pkg_path, 'deployment_policies', 'vae_encoder.onnx')
+        preprocess_model_path = os.path.join(pkg_path, 'deployment_policies', 'vae_realsense_3.onnx')
 
     if known_args.policy_path:
         policy_model_path = os.path.expanduser(known_args.policy_path)
